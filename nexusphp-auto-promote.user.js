@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NexusPHP PT 自动晋级助手
 // @namespace    https://github.com/493Arceus/nexusphp-auto-promote
-// @version      1.5.12
+// @version      1.5.13
 // @description  自动解析 NexusPHP PT 站点常见问题中的等级晋级/降级规则，根据规则使用魔力值兑换上传/下载量，辅助用户保持分享率并自动晋级
 // @author       superuser and Codex
 // @license      MIT
@@ -1317,7 +1317,7 @@
 
     const UserStats = {
         /** 从页面收集用户状态（异步：本地信息不全时会主动抓取 userdetails 页面补齐） */
-        async collect() {
+        async collect({ forceDetailsRefresh = false } = {}) {
             Log.info('收集用户状态...');
             const cached = Storage.getUserStats() || {};
 
@@ -1357,8 +1357,10 @@
             // 以便后续只读抓取 userdetails.php 补齐注册时间和做种积分。
             if (!stats.userId && cached.userId) stats.userId = cached.userId;
 
-            // 关键数据缺失时，主动抓取自己的 userdetails 页面补齐（最权威数据源）
-            await this._maybeFetchUserDetails(stats, !!getSiteLevelMetadata(window.location.hostname));
+            // 已知站点默认优先使用用户详情页；用户手动刷新时绕过本地节流，
+            // 防止仍停留在旧页面 DOM 时覆盖掉刚验证过的兑换结果。
+            const forceAuthoritative = forceDetailsRefresh || !!getSiteLevelMetadata(window.location.hostname);
+            await this._maybeFetchUserDetails(stats, forceAuthoritative, forceDetailsRefresh);
 
             // 个别页面既不含详情字段，也可能没有可用 UID。此时不能把已确认的数据写成 0。
             // 如果当前页面识别到的是另一个 UID，则绝不复用旧账号缓存。
@@ -1405,7 +1407,7 @@
          * 当等级/魔力值/注册时间缺失或置信度低时，
          * 主动 fetch 自己的 userdetails.php 页面，在解析后的 DOM 中提取
          */
-        async _maybeFetchUserDetails(stats, forceAuthoritative = false) {
+        async _maybeFetchUserDetails(stats, forceAuthoritative = false, bypassFetchThrottle = false) {
             const needClass = forceAuthoritative || !stats.className || stats.classOrder < 0 || stats.classOrder === 99;
             const needBonus = forceAuthoritative || !stats.bonus;
             const needJoin = forceAuthoritative || !stats.joinTime;
@@ -1418,12 +1420,15 @@
 
             // 5 分钟内不重复抓取，避免频繁请求
             const now = Date.now();
-            if (this._lastFetchTime && now - this._lastFetchTime < 300000) return;
+            if (!bypassFetchThrottle && this._lastFetchTime && now - this._lastFetchTime < 300000) return;
 
             try {
                 const url = `/userdetails.php?id=${stats.userId}`;
                 Log.info(`读取用户详情页: ${url}`);
-                const resp = await fetch(url, { credentials: 'same-origin' });
+                const resp = await fetch(url, {
+                    credentials: 'same-origin',
+                    cache: forceAuthoritative ? 'no-store' : 'default',
+                });
                 if (!resp.ok) {
                     Log.warn(`userdetails 页面请求失败: HTTP ${resp.status}`);
                     return;
@@ -1971,6 +1976,26 @@
                 : `冷却中（剩余 ${Math.ceil(remainingMs / 60000)} 分钟）`;
         },
 
+        /** 读取服务器当前 G 值；不信任当前停留页面的旧 DOM。 */
+        async _fetchCurrentBonus(cacheKey = 'np_bonus', nonce = Date.now()) {
+            try {
+                const bonusUrl = new URL('mybonus.php', window.location.href);
+                bonusUrl.searchParams.set(cacheKey, String(nonce));
+                const response = await fetch(bonusUrl.href, {
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                });
+                if (!response.ok) return null;
+                const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+                const stats = { bonus: 0 };
+                UserStats._extractBonus(stats, doc);
+                return Number.isFinite(stats.bonus) && stats.bonus > 0 ? stats.bonus : null;
+            } catch (e) {
+                Log.warn('读取服务器当前魔力值失败:', e);
+                return null;
+            }
+        },
+
         /**
          * GGPT 的 POST 返回页可能仍是提交前的旧余额；必须再发一次禁缓存 GET，
          * 读取服务器最新 G 值后才能判断兑换是否真正完成。
@@ -1982,25 +2007,15 @@
             }
             try {
                 for (let attempt = 0; attempt < 3; attempt++) {
-                    const verifyUrl = new URL('mybonus.php', window.location.href);
-                    verifyUrl.searchParams.set('np_verify', `${Date.now()}-${attempt}`);
-                    const response = await fetch(verifyUrl.href, {
-                        credentials: 'same-origin',
-                        cache: 'no-store',
-                    });
-                    if (!response.ok) {
-                        return { success: false, reason: `核验兑换结果失败（HTTP ${response.status}）` };
-                    }
-                    const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
-                    const stats = { bonus: 0 };
-                    UserStats._extractBonus(stats, doc);
-                    const afterBonus = Number.isFinite(stats.bonus) && stats.bonus > 0 ? stats.bonus : null;
+                    const afterBonus = await this._fetchCurrentBonus('np_verify', `${Date.now()}-${attempt}`);
                     if (afterBonus === null) {
                         return { success: false, reason: '无法从站点返回页确认魔力值扣减' };
                     }
                     if (afterBonus < beforeBonus) {
                         const deducted = beforeBonus - afterBonus;
-                        const tolerance = Math.max(0.1, Number(expectedCost) * 0.000001);
+                        // 站点余额只显示到 0.1 G，且后台结算可能产生极小残差。
+                        // 对 10,000 G 档最多接受 1 G；较低档最多接受 0.2 G，绝不放宽为大额百分比。
+                        const tolerance = Math.max(0.2, Math.min(1, Number(expectedCost) * 0.0001));
                         if (expectedCost > 0 && Math.abs(deducted - expectedCost) > tolerance) {
                             return {
                                 success: false,
@@ -2009,7 +2024,12 @@
                                 reason: `G值实际减少 ${deducted.toFixed(1)}，与本档应扣 ${expectedCost} 不一致；已停止循环以避免重复兑换`,
                             };
                         }
-                        return { ...result, afterBonus, deducted };
+                        const costDelta = expectedCost > 0 ? deducted - expectedCost : 0;
+                        const accountingWarning = Math.abs(costDelta) > 0.1;
+                        if (accountingWarning) {
+                            Log.warn(`站点余额核验存在 ${costDelta.toFixed(1)} G 小额残差，按已完成处理`);
+                        }
+                        return { ...result, afterBonus, deducted, costDelta, accountingWarning };
                     }
                     if (attempt < 2) await sleep((attempt + 1) * 500);
                 }
@@ -2200,6 +2220,20 @@
                         await sleep(waitMs + 250);
                     }
 
+                    // 估算页与当前页面都可能是旧 DOM；每批提交前以服务器余额作唯一基准。
+                    const freshBonus = await this._fetchCurrentBonus('np_before', `${Date.now()}-${i}-${retries}`);
+                    if (freshBonus === null) {
+                        return {
+                            success: false,
+                            partial: completedRuns > 0,
+                            gb: completedRuns * 100,
+                            cost: totalCost,
+                            afterBonus: currentBonus,
+                            reason: '无法读取提交前的服务器魔力值，已停止以避免误兑换',
+                        };
+                    }
+                    currentBonus = freshBonus;
+
                     const minBonusKeep = Math.max(0, Number(opts.minBonusKeep) || 0);
                     if (tier.cost > currentBonus - minBonusKeep) {
                         return {
@@ -2219,7 +2253,7 @@
                     );
                     if (result.success) {
                         currentBonus = result.afterBonus;
-                        totalCost += tier.cost;
+                        totalCost += Number.isFinite(result.deducted) ? result.deducted : tier.cost;
                         completedRuns++;
                         Storage.setLastExchange(Date.now());
 
@@ -2231,7 +2265,10 @@
                         if (updated.downloaded > 0) updated.ratio = updated.uploaded / updated.downloaded;
                         Storage.setUserStats(updated);
 
-                        opts.onProgress?.({ phase: 'success', completedRuns, totalRuns, gb: completedRuns * 100, type });
+                        opts.onProgress?.({
+                            phase: 'success', completedRuns, totalRuns, gb: completedRuns * 100, type,
+                            accountingWarning: result.accountingWarning,
+                        });
                         Log.info(`循环兑换进度: ${typeName} ${completedRuns}/${totalRuns}（${completedRuns * 100} GB）`);
                         break;
                     }
@@ -2912,7 +2949,7 @@
                 refreshBtn.addEventListener('click', async () => {
                     refreshBtn.disabled = true;
                     try {
-                        await UserStats.collect();
+                        await UserStats.collect({ forceDetailsRefresh: true });
                         this.update();
                         showNotification('状态已刷新', 'info', 2000);
                     } finally {
@@ -2979,12 +3016,16 @@
                             : 0;
                         if (!confirm([
                             `确认执行 ${detail.runs} 次 100 GB ${typeName}兑换？`,
+                            `后台将连续执行 ${detail.runs} 批，每批固定 100 GB，无需逐批点击。`,
                             `目标总量：${gb} GB`,
                             `实际兑换：${detail.actualGB} GB`,
                             `预计消耗：${formatInteger(detail.cost)} G`,
+                            `预计站点冷却等待：约 ${Math.ceil((Math.max(0, detail.runs - 1) * (CONFIG.EXCHANGE_COOLDOWN + 250) + BonusExchange.getCooldownRemaining()) / 1000)} 秒（不含网络提交与核验）`,
                             ...(estimate.pageBonus > 0 ? [`当前魔力值：${formatInteger(estimate.pageBonus)} G`] : []),
                             ...(shortage > 0 ? [`完成全部任务还差：${formatInteger(shortage)} G，余额不足时将停止`] : []),
                         ].join('\n'))) return;
+                        manualBtn.textContent = `⏳ 0/${detail.runs}`;
+                        showNotification(`已开始后台兑换：共 ${detail.runs} 批，页面无需逐批点击`, 'info', 4000);
                         const result = await BonusExchange.executeManual(gb, type, {
                             parsed: estimate.parsed,
                             onProgress: ({ phase, completedRuns, totalRuns }) => {
