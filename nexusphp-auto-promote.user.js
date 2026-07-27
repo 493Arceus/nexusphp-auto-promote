@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         NexusPHP PT 自动晋级助手
-// @namespace    https://github.com/sisyphus/nexusphp-auto-promote
-// @version      1.5.10
+// @namespace    https://github.com/493Arceus/nexusphp-auto-promote
+// @version      1.5.12
 // @description  自动解析 NexusPHP PT 站点常见问题中的等级晋级/降级规则，根据规则使用魔力值兑换上传/下载量，辅助用户保持分享率并自动晋级
-// @author       Sisyphus
+// @author       superuser and Codex
 // @license      MIT
 //
 // @match        *://*/*
@@ -22,7 +22,7 @@
 //
 // @connect      *
 // @run-at       document-end
-// @supportURL   https://github.com/sisyphus/nexusphp-auto-promote
+// @supportURL   https://scriptcat.org/zh-CN/script-show-page/7191
 //
 // @description:zh-CN 自动解析 NexusPHP PT 站点常见问题中的等级晋级/降级规则，根据规则使用魔力值兑换上传/下载量，辅助用户保持分享率并自动晋级
 // ==/UserScript==

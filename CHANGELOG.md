@@ -2,6 +2,14 @@
 
 本文件记录可核对的近期版本变更。版本号以 [nexusphp-auto-promote.user.js](./nexusphp-auto-promote.user.js) 文件头为准。
 
+## [1.5.12] - 2026-07-27
+
+### 发布信息
+
+- `@namespace` 更新为 GitHub 仓库地址。
+- `@supportURL` 设为 ScriptCat 发布页。
+- 作者信息更新为 `superuser and Codex`。
+
 ## [1.5.10] - 2026-07-27
 
 ### 修复
