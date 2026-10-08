@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NexusPHP PT 自动晋级助手
 // @namespace    https://github.com/493Arceus/nexusphp-auto-promote
-// @version      1.5.13
+// @version      1.6.2
 // @description  自动解析 NexusPHP PT 站点常见问题中的等级晋级/降级规则，根据规则使用魔力值兑换上传/下载量，辅助用户保持分享率并自动晋级
 // @author       superuser and Codex
 // @license      MIT
@@ -53,9 +53,11 @@
         // 自动兑换默认值（均可在设置面板修改）
         AUTO_EXCHANGE_DEFAULTS: {
             autoExchange: false,          // 自动兑换总开关（默认关，需手动开启）
+            autoExchangeAccountId: null,
+            autoExchangeTaskVersion: 0,
             autoExchangeMode: 'promotion',// 'promotion' 晋级驱动 | 'fixed' 定时定额 | 'amount' 按量完成
             autoExchangeIntervalMin: 60,  // 兑换间隔（分钟）
-            autoExchangeFixedGB: 10,      // 定时定额模式：每次兑换 GB 数
+            autoExchangeFixedGB: 100,     // 定时定额模式：每次兑换 GB 数
             autoExchangeFixedType: 'upload', // 定时定额模式：兑换类型 'upload' | 'download'
             autoExchangeAmountGB: 0,      // 按量完成模式：目标兑换量（GB）
             autoExchangeAmountTierKey: '',// 按量完成模式：站点档位，格式 type:value
@@ -71,6 +73,7 @@
             RULES: 'NP_RULES',
             USER_STATS: 'NP_USER_STATS',
             LAST_EXCHANGE: 'NP_LAST_EXCHANGE',
+            EXCHANGE_STOP: 'NP_EXCHANGE_STOP',
             SETTINGS: 'NP_SETTINGS',
             PARSED_FAQ: 'NP_PARSED_FAQ',
         },
@@ -132,7 +135,7 @@
         // 分享率要求（包含"大于或等于""大于等于""≥"等变体）
         RATIO_REQ: /分享率(?:大于或等于|大于等于|大于|高于|超过|≥|>=|>)?\s*(\d+(?:\.\d+)?)/i,
         // 分享率降级阈值
-        RATIO_DEMOTE: /分享率(?:低于|小于或等于|小于等于|小于|≤|<=|<)?\s*(\d+(?:\.\d+)?)/i,
+        RATIO_DEMOTE: /(?:分享率|share\s*ratio|ratio)\s*(?:低于|小于或等于|小于等于|小于|≤|<=|<|below|less\s+than)\s*(\d+(?:\.\d+)?)/i,
         // 做种积分要求
         BONUS_REQ: /(?:做种积分|做種積分|Seeding Points?|保种积分|seeding bonus)(?:大于|高于|超过|>=|>|至少)?\s*(\d+(?:\.\d+)?)/i,
         // 通用大小格式
@@ -433,43 +436,22 @@
     }
 
     function formatInteger(value) {
-        return Math.round(Number(value) || 0).toLocaleString('zh-CN');
+        return (Number(value) || 0).toLocaleString('zh-CN', { maximumFractionDigits: 6 });
     }
 
     function formatExchangeEstimateParts(estimate) {
         const parts = [];
         if (estimate?.upload?.runs) {
-            parts.push(`上传 ${estimate.upload.actualGB} GB / ${estimate.upload.runs} 次 / ${formatInteger(estimate.upload.cost)} G`);
+            parts.push(`增加上传 ${estimate.upload.actualGB} GB / ${estimate.upload.runs} 次 / ${formatInteger(estimate.upload.cost)} G`);
         }
         if (estimate?.download?.runs) {
-            parts.push(`下载 ${estimate.download.actualGB} GB / ${estimate.download.runs} 次 / ${formatInteger(estimate.download.cost)} G`);
+            parts.push(`${estimate.download.deltaGB < 0 ? '减少' : '增加'}下载 ${estimate.download.actualGB} GB / ${estimate.download.runs} 次 / ${formatInteger(estimate.download.cost)} G`);
         }
         return parts;
     }
 
-    function confirmTimeUnmetExchange({ evaluation, estimate, currentBonus }) {
-        const reg = evaluation?.details?.nextPromotion?.regWeeks;
-        const timeText = reg?.known
-            ? `注册时间还需 ${reg.remainingText}（预计 ${reg.expectedDate} 达标）`
-            : '注册时间未知，无法计算还需多久';
-        const remainingBonus = Number(currentBonus) - Number(estimate?.totalCost || 0);
-        const balanceLines = remainingBonus >= 0
-            ? [`预计兑换后剩余：${formatInteger(remainingBonus)} G`]
-            : [
-                `当前魔力值不足，完成全部计划还差：${formatInteger(-remainingBonus)} G`,
-                '确认后会按“先上传、后下载”执行，并在余额不足时停止。',
-            ];
-        return confirm([
-            `${timeText}。`,
-            '现在兑换流量后仍不会立即晋级。',
-            '',
-            ...formatExchangeEstimateParts(estimate),
-            `预计总消耗：${formatInteger(estimate?.totalCost)} G`,
-            `当前魔力值：${formatInteger(currentBonus)} G`,
-            ...balanceLines,
-            '',
-            '是否仍要继续兑换？',
-        ].join('\n'));
+    function confirmPromotionExchange(context) {
+        return Panel._confirmExchange({ ...context, title: '确认晋级兑换' });
     }
 
     /** DOM 辅助: 查找包含指定文本的元素 */
@@ -552,10 +534,31 @@
     // ============================================================
 
     const Storage = {
+        _accountId: null,
+
+        setAccount(userId) {
+            this._accountId = /^\d+$/.test(String(userId)) && Number(userId) > 0 ? String(userId) : null;
+        },
+
+        getAccount() {
+            return this._accountId;
+        },
+
+        _key(key) {
+            const name = CONFIG.STORAGE_KEYS[key] || key;
+            const accountScoped = name === CONFIG.STORAGE_KEYS.USER_STATS || name === CONFIG.STORAGE_KEYS.LAST_EXCHANGE;
+            if (accountScoped && !this._accountId) return null;
+            return `${window.location.hostname.toLowerCase()}:${name}${accountScoped ? `:${this._accountId}` : ''}`;
+        },
+
         get(key, defaultValue) {
             try {
-                const val = GM_getValue(CONFIG.STORAGE_KEYS[key] || key);
-                return val !== undefined && val !== null ? JSON.parse(val) : defaultValue;
+                const storageKey = this._key(key);
+                if (!storageKey) return defaultValue;
+                const val = GM_getValue(storageKey);
+                return val !== undefined && val !== null
+                    ? JSON.parse(val, (name, value) => value === '__NP_INFINITY__' ? Infinity : value)
+                    : defaultValue;
             } catch (e) {
                 return defaultValue;
             }
@@ -563,7 +566,9 @@
 
         set(key, value) {
             try {
-                GM_setValue(CONFIG.STORAGE_KEYS[key] || key, JSON.stringify(value));
+                const storageKey = this._key(key);
+                if (!storageKey) return;
+                GM_setValue(storageKey, JSON.stringify(value, (name, item) => item === Infinity ? '__NP_INFINITY__' : item));
             } catch (e) {
                 console.error('[NP Auto-Promote] Storage.set error:', e);
             }
@@ -571,7 +576,8 @@
 
         delete(key) {
             try {
-                GM_deleteValue(CONFIG.STORAGE_KEYS[key] || key);
+                const storageKey = this._key(key);
+                if (storageKey) GM_deleteValue(storageKey);
             } catch (e) {
                 console.error('[NP Auto-Promote] Storage.delete error:', e);
             }
@@ -586,7 +592,11 @@
         },
 
         getUserStats() {
-            return this.get('USER_STATS', null);
+            const stats = this.get('USER_STATS', null);
+            if (stats && stats.ratio === null) {
+                stats.ratio = stats.downloaded > 0 ? stats.uploaded / stats.downloaded : (stats.uploaded > 0 ? Infinity : 0);
+            }
+            return stats;
         },
 
         setUserStats(stats) {
@@ -629,13 +639,17 @@
 
     /**
      * 已知站点优先使用 PT-depiler 风格的站点 metadata。
-     * 不混入旧 FAQ 结果：旧解析器的宽泛分享率正则可能把晋级阈值误当成降级阈值。
+     * 只保留新版 FAQ 解析确认的降级条件，避免旧缓存把晋级分享率当作降级线。
      */
     function ensureCanonicalSiteRules() {
         const canonical = getCanonicalSiteRules(window.location.hostname);
         if (canonical.length === 0) return [];
 
-        const merged = canonical;
+        const savedRules = Storage.getRules();
+        const merged = canonical.map(rule => {
+            const saved = savedRules.find(item => item.order === rule.order && item.demotionSource === 'faq-v2');
+            return saved ? { ...rule, demotion: saved.demotion, isDemotable: saved.isDemotable, isKept: rule.isKept || saved.isKept, demotionSource: 'faq-v2' } : rule;
+        });
         Storage.setRules(merged);
         Storage.setParsedFAQ({
             rules: merged,
@@ -681,7 +695,7 @@
             position: fixed;
             z-index: 99999;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            font-size: 13px;
+            font-size: 14px;
             line-height: 1.5;
             color: #e0e0e0;
             background: rgba(30, 30, 40, 0.95);
@@ -689,9 +703,11 @@
             border-radius: 10px;
             box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
             backdrop-filter: blur(8px);
-            min-width: 280px;
-            max-width: 380px;
-            user-select: none;
+            width: min(360px, calc(100vw - 24px));
+            max-width: calc(100vw - 24px);
+            box-sizing: border-box;
+            overflow-wrap: anywhere;
+            font-variant-numeric: tabular-nums;
             transition: opacity 0.3s ease, transform 0.3s ease;
         }
         #np-panel.np-top-right { top: 60px; right: 20px; }
@@ -727,7 +743,7 @@
         #np-panel-toggle:hover { color: #fff; }
         #np-panel-body {
             padding: 10px 12px;
-            max-height: 400px;
+            max-height: min(560px, calc(100dvh - 120px));
             overflow-y: auto;
         }
         #np-panel-body::-webkit-scrollbar { width: 4px; }
@@ -743,7 +759,7 @@
             text-transform: uppercase;
             color: #888;
             margin-bottom: 4px;
-            letter-spacing: 0.5px;
+            letter-spacing: 0;
         }
         .np-stat-row {
             display: flex;
@@ -780,7 +796,8 @@
             background: rgba(60, 70, 120, 0.5);
             color: #8ab4f8;
             cursor: pointer;
-            font-size: 12px;
+            font-size: 13px;
+            min-height: 32px;
             transition: all 0.2s ease;
         }
         .np-btn:hover {
@@ -807,9 +824,10 @@
         }
         .np-btn.success:hover { background: rgba(50, 160, 80, 0.6); }
         .np-btn:disabled {
-            opacity: 0.4;
+            opacity: 0.65;
             cursor: not-allowed;
         }
+        #np-panel [hidden], .np-dialog [hidden] { display:none !important; }
 
         .np-badge {
             display: inline-block;
@@ -845,6 +863,9 @@
             box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
             animation: np-slideIn 0.3s ease;
             pointer-events: none;
+            max-width: calc(100vw - 32px);
+            box-sizing: border-box;
+            overflow-wrap: anywhere;
         }
         .np-notification.info { background: rgba(30, 60, 120, 0.95); color: #8ab4f8; border: 1px solid rgba(50, 110, 200, 0.4); }
         .np-notification.success { background: rgba(30, 80, 50, 0.95); color: #81c995; border: 1px solid rgba(50, 160, 80, 0.4); }
@@ -854,6 +875,48 @@
         @keyframes np-slideIn {
             from { opacity: 0; transform: translateX(-50%) translateY(-20px); }
             to { opacity: 1; transform: translateX(-50%) translateY(0); }
+        }
+        #np-panel button:focus-visible, #np-panel input:focus-visible, #np-panel select:focus-visible,
+        .np-dialog button:focus-visible, .np-dialog input:focus-visible, .np-dialog select:focus-visible {
+            outline: 2px solid #a8c7fa;
+            outline-offset: 2px;
+        }
+        .np-overlay { position:fixed; inset:0; z-index:100001; background:rgba(0,0,0,0.6); display:flex; align-items:center; justify-content:center; }
+        .np-dialog { background:#24242c; color:#e0e0e0; border:1px solid #55555e; border-radius:8px; padding:20px; width:min(460px,calc(100vw - 32px)); max-height:calc(100dvh - 40px); overflow:auto; box-sizing:border-box; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; overflow-wrap:anywhere; }
+        .np-dialog h3 { margin:0 0 12px; font-size:16px; }
+        .np-dialog p { margin:8px 0; }
+        .np-dialog-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:16px; }
+        #np-calculator { color:#ededf1; font-size:15px; }
+        #np-calculator label { display:block; color:#ededf1; font-weight:600; margin-bottom:6px; }
+        #np-calculator h3 { color:#ededf1; font-size:18px; }
+        #np-calculator #np-calc-result { color:#ededf1; line-height:1.7; font-variant-numeric:tabular-nums; }
+        #np-calculator #np-calc-result strong { color:#a8d9b8; }
+        #np-calculator .np-price-table { width:100%; table-layout:fixed; border-collapse:collapse; background:#24242c !important; color:#ededf1 !important; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif !important; }
+        #np-calculator .np-price-table th, #np-calculator .np-price-table td { padding:10px 8px !important; border:0 !important; border-bottom:1px solid #50505b !important; color:#ededf1 !important; background:#24242c !important; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif !important; vertical-align:middle; text-align:left; height:auto !important; }
+        #np-calculator .np-price-table th { background:#32323d !important; color:#d9d9e2 !important; font-weight:600 !important; }
+        #np-calculator .np-price-table tbody tr:nth-child(even) td { background:#2c2c36 !important; }
+        #np-calculator .np-price-table th:not(:first-child), #np-calculator .np-price-table td:not(:first-child) { text-align:right; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+        #np-calculator .np-price-table th:first-child { width:44%; }
+        #np-calculator .np-price-table caption { text-align:left; padding:0 0 8px; color:#ededf1 !important; background:transparent !important; font-weight:600; }
+        .np-condition { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; padding:7px 0; border-bottom:1px solid #45454d; }
+        .np-condition-detail { color:#c5c5ce; font-size:12px; grid-column:1 / -1; }
+        .np-task { margin:8px 0; padding:8px 0; border-top:1px solid #45454d; border-bottom:1px solid #45454d; }
+        .np-task p { margin:4px 0; }
+        .np-task progress { width:100%; height:8px; accent-color:#81c995; }
+        #np-auto-state { color:#c5c5ce; font-size:12px; margin-bottom:6px; }
+        @media (max-width:480px) {
+            #np-panel.np-top-right, #np-panel.np-top-left { top:12px; right:12px; left:auto; }
+            #np-panel-body { max-height:calc(100dvh - 80px); }
+            #np-panel, .np-dialog { font-size:15px; }
+            #np-panel .np-btn, .np-dialog .np-btn { min-height:44px; }
+            #np-panel input[type="number"], #np-panel select, .np-dialog input[type="number"], .np-dialog select { min-height:40px; font-size:14px !important; }
+            .np-dialog label:has(input[type="checkbox"]) { min-height:44px; }
+            #np-panel-toggle { min-width:44px; min-height:44px; }
+            .np-condition-detail, #np-auto-state { font-size:13px; }
+        }
+        @media (prefers-reduced-motion:reduce) {
+            #np-panel, .np-btn, .np-notification { animation:none; transition:none; }
+            .np-btn:active { transform:none; }
         }
     `;
 
@@ -908,9 +971,9 @@
         parse() {
             Log.info('开始解析 FAQ 晋级/降级规则...');
 
-            // GGPT 等已知站点的晋级条件来自站点 metadata，不再从 FAQ 宽泛猜测。
+            // 已知站点保留 metadata 晋级条件，仅在 FAQ 页补充明确的降级条件。
             const canonicalRules = getCanonicalSiteRules(window.location.hostname);
-            if (canonicalRules.length > 0) {
+            if (canonicalRules.length > 0 && getPageType() !== 'faq') {
                 const rules = ensureCanonicalSiteRules();
                 Log.info(`已加载 ${rules.length} 个站点等级规则`);
                 return rules;
@@ -928,7 +991,7 @@
                 // 检查是否包含等级相关关键词
                 if (this._isPromotionRelated(text)) {
                     Log.debug('找到晋级相关 FAQ 内容');
-                    const tableRules = this._parseTable(answer);
+                    const tableRules = this._parseTable(answer.element || answer);
                     if (tableRules && tableRules.length > 0) {
                         rules = rules.concat(tableRules);
                     } else {
@@ -963,7 +1026,7 @@
             }
 
             // 排序（按等级权重）
-            rules.sort((a, b) => (a.order || 99) - (b.order || 99));
+            rules.sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
 
             // 去重
             rules = this._deduplicate(rules);
@@ -975,8 +1038,17 @@
                 r.promotion?.uploadBytes ||
                 r.promotion?.ratioReq ||
                 r.promotion?.bonusReq ||
-                r.demotion?.ratioDemote
+                Number.isFinite(r.demotion?.ratioDemote) || r.isKept
             );
+
+            if (canonicalRules.length > 0) {
+                const savedRules = ensureCanonicalSiteRules();
+                rules = savedRules.map(rule => {
+                    const parsed = rules.find(item => item.order === rule.order &&
+                        (Number.isFinite(item.demotion?.ratioDemote) || item.isKept));
+                    return parsed ? { ...rule, demotion: parsed.demotion, isDemotable: parsed.isDemotable, isKept: rule.isKept || parsed.isKept, demotionSource: 'faq-v2' } : rule;
+                });
+            }
 
             Log.info(`解析完成，共找到 ${rules.length} 个等级规则`);
             if (rules.length > 0) {
@@ -1056,12 +1128,13 @@
 
         /** 从表格解析等级规则 */
         _parseTable(container) {
-            const tables = container.querySelectorAll ? container.querySelectorAll('table') : [];
+            const tables = container.matches?.('table') ? [container] :
+                (container.querySelectorAll ? container.querySelectorAll('table') : []);
             const rules = [];
 
             for (const table of tables) {
                 const rows = table.querySelectorAll('tr');
-                if (rows.length < 2) continue;
+                if (rows.length === 0) continue;
 
                 // 检测表头，找到层级列索引
                 const firstRow = rows[0];
@@ -1075,6 +1148,8 @@
                     if (/等级|class|级别|group|角色|身份/i.test(text)) { classIdx = i; hasHeader = true; }
                     if (/要求|条件|requirement|condition|晋级|提升|升级|规则|降级|说明|privileges?|权限|描述/i.test(text)) { reqIdx = i; hasHeader = true; }
                 }
+
+                if (this._isClassKeyword((firstCells[0]?.textContent || '').trim())) hasHeader = false;
 
                 // 如果没找到表头，根据列数推断列索引（无表头时第一行就是数据）
                 if (!hasHeader) {
@@ -1096,13 +1171,11 @@
                     const className = (cells[classIdx >= 0 ? classIdx : 0].textContent || '').trim();
                     if (!className || className.length > 50) continue;
 
-                    const reqText = reqIdx >= 0 ? (cells[reqIdx].textContent || '').trim() : '';
-                    if (!reqText || reqText.length < 10) continue;
+                    const reqText = Array.from(cells).filter((cell, index) => index !== (classIdx >= 0 ? classIdx : 0))
+                        .map(cell => (cell.textContent || '').trim()).join(' | ');
+                    if (!reqText || reqText.length < 5) continue;
 
-                    // 提取每个列的内容用于完整分析
-                    const allText = Array.from(cells).map(c => (c.textContent || '').trim()).join(' | ');
-
-                    const parsed = this._extractRequirements(reqText || allText);
+                    const parsed = this._extractRequirements(reqText);
                     if (parsed) {
                         parsed.className = this._cleanClassName(className);
                         parsed.rawName = className;
@@ -1237,6 +1310,7 @@
             // 检查是否可提升/可降级
             result.isPromotable = PATTERNS.PROMOTE_KEYWORDS.test(text);
             result.isDemotable = PATTERNS.DEMOTE_KEYWORDS.test(text);
+            result.isKept = /(?:不会|不再|永不|不)(?:被|自动)?降级|never\s+(?:be\s+)?demoted|not\s+(?:be\s+)?demoted/i.test(text);
 
             // 注册时间
             const regMatch = text.match(PATTERNS.REG_TIME);
@@ -1274,10 +1348,12 @@
 
             // 分享率降级阈值
             const ratioDemoteMatch = text.match(PATTERNS.RATIO_DEMOTE);
-            if (ratioDemoteMatch) {
+            if (ratioDemoteMatch && !result.isKept) {
                 result.demotion.ratioDemote = parseFloat(ratioDemoteMatch[1]);
                 result.isDemotable = true;
             }
+            if (result.isKept) result.isDemotable = false;
+            result.demotionSource = 'faq-v2';
 
             // 做种积分要求
             const bonusMatch = text.match(PATTERNS.BONUS_REQ);
@@ -1316,16 +1392,16 @@
     // ============================================================
 
     const UserStats = {
+        _pageLoadedAt: Date.now(),
+
         /** 从页面收集用户状态（异步：本地信息不全时会主动抓取 userdetails 页面补齐） */
         async collect({ forceDetailsRefresh = false } = {}) {
             Log.info('收集用户状态...');
-            const cached = Storage.getUserStats() || {};
-
             const stats = {
                 uploaded: 0,
                 downloaded: 0,
                 ratio: 0,
-                bonus: 0,
+                bonus: null,
                 seedingBonus: 0,
                 className: '',
                 classOrder: -1,
@@ -1340,36 +1416,48 @@
             this._extractUserId(stats);
             // PT-depiler/NexusPHP 流程：当前页无 UID 时先读首页，再请求自己的 userdetails。
             if (!stats.userId) await this._fetchUserIdFromIndex(stats);
+            Storage.setAccount(stats.userId);
+            const cached = Storage.getUserStats() || {};
+            const exchangeAtStart = Storage.getLastExchange();
+            const sameUser = !!stats.userId && String(cached.userId) === String(stats.userId);
+            const exchangedOnPage = sameUser && exchangeAtStart >= this._pageLoadedAt;
 
             // 从用户详情页或首页提取传输数据
-            this._extractTraffic(stats);
+            if (exchangedOnPage) {
+                stats.uploaded = cached.uploaded;
+                stats.downloaded = cached.downloaded;
+                stats.ratio = cached.ratio;
+                stats.bonus = cached.bonus;
+            } else {
+                this._extractTraffic(stats);
+            }
 
             // 提取等级
             this._extractClass(stats);
 
             // 提取魔力值
-            this._extractBonus(stats);
+            if (!exchangedOnPage) this._extractBonus(stats);
 
             // 提取注册时间
             this._extractJoinTime(stats);
 
-            // mybonus 等页面通常没有 UID；沿用同一账号的已知 UID，
-            // 以便后续只读抓取 userdetails.php 补齐注册时间和做种积分。
-            if (!stats.userId && cached.userId) stats.userId = cached.userId;
-
             // 已知站点默认优先使用用户详情页；用户手动刷新时绕过本地节流，
             // 防止仍停留在旧页面 DOM 时覆盖掉刚验证过的兑换结果。
-            const forceAuthoritative = forceDetailsRefresh || !!getSiteLevelMetadata(window.location.hostname);
-            await this._maybeFetchUserDetails(stats, forceAuthoritative, forceDetailsRefresh);
+            const forceAuthoritative = exchangedOnPage || forceDetailsRefresh || !!getSiteLevelMetadata(window.location.hostname);
+            await this._maybeFetchUserDetails(stats, forceAuthoritative, exchangedOnPage || forceDetailsRefresh);
+
+            // 兑换确认比在途详情请求更新，不能让旧响应覆盖已确认的余额和流量。
+            if (Storage.getAccount() === String(stats.userId) && Storage.getLastExchange() !== exchangeAtStart) {
+                return Storage.getUserStats() || stats;
+            }
 
             // 个别页面既不含详情字段，也可能没有可用 UID。此时不能把已确认的数据写成 0。
             // 如果当前页面识别到的是另一个 UID，则绝不复用旧账号缓存。
-            const sameUser = !cached.userId || !stats.userId || String(cached.userId) === String(stats.userId);
             if (sameUser) {
                 if (!stats.uploaded && cached.uploaded) stats.uploaded = cached.uploaded;
                 if (!stats.downloaded && cached.downloaded) stats.downloaded = cached.downloaded;
                 if (!stats.ratio && cached.ratio) stats.ratio = cached.ratio;
-                if (!stats.bonus && cached.bonus) stats.bonus = cached.bonus;
+                if (!Number.isFinite(stats.bonus) && Number.isFinite(cached.bonus)) stats.bonus = cached.bonus;
                 if (!stats.className && cached.className) {
                     stats.className = cached.className;
                     stats.classOrder = cached.classOrder;
@@ -1399,7 +1487,7 @@
             }
 
             Log.info('用户状态:', stats);
-            Storage.setUserStats(stats);
+            if (Storage.getAccount() === String(stats.userId)) Storage.setUserStats(stats);
             return stats;
         },
 
@@ -1409,7 +1497,7 @@
          */
         async _maybeFetchUserDetails(stats, forceAuthoritative = false, bypassFetchThrottle = false) {
             const needClass = forceAuthoritative || !stats.className || stats.classOrder < 0 || stats.classOrder === 99;
-            const needBonus = forceAuthoritative || !stats.bonus;
+            const needBonus = forceAuthoritative || !Number.isFinite(stats.bonus);
             const needJoin = forceAuthoritative || !stats.joinTime;
             const needTraffic = forceAuthoritative || (!stats.uploaded && !stats.downloaded);
             if (!needClass && !needBonus && !needJoin && !needTraffic) return;
@@ -1420,7 +1508,7 @@
 
             // 5 分钟内不重复抓取，避免频繁请求
             const now = Date.now();
-            if (!bypassFetchThrottle && this._lastFetchTime && now - this._lastFetchTime < 300000) return;
+            if (!bypassFetchThrottle && this._lastFetchUserId === stats.userId && this._lastFetchTime && now - this._lastFetchTime < 300000) return;
 
             try {
                 const url = `/userdetails.php?id=${stats.userId}`;
@@ -1451,6 +1539,7 @@
                 if (needBonus) this._extractBonus(stats, doc);
                 if (needJoin) this._extractJoinTime(stats, doc);
                 this._lastFetchTime = now;
+                this._lastFetchUserId = stats.userId;
                 stats.detailsFetchedAt = now;
             } catch (e) {
                 Log.warn('抓取用户详情页失败:', e && e.message ? e.message : e);
@@ -1467,14 +1556,6 @@
                 if (match) stats.userId = parseInt(match[1]);
             }
 
-            // 方法 2: 任意 userdetails 链接
-            if (!stats.userId) {
-                const anyLink = doc.querySelector('a[href*="userdetails.php"][href*="id="]');
-                if (anyLink) {
-                    const match = anyLink.getAttribute('href').match(/id=(\d+)/);
-                    if (match) stats.userId = parseInt(match[1]);
-                }
-            }
         },
 
         /** NexusPHP 通用流程的第一步：从首页 #info_block 获取当前登录用户 ID。 */
@@ -1615,17 +1696,18 @@
         /** 提取魔力值 */
         _extractBonus(stats, root) {
             const doc = root || document;
+            let bonus = null;
 
             // 方法 1: userdetails 页面 rowhead 旁的魔力值
             const bonusRow = findRowheadSibling(['魔力值', '魔力', 'Karma'], doc);
             if (bonusRow) {
                 const m = (bonusRow.textContent || '').match(/([\d,]+(?:\.\d+)?)/);
-                if (m) stats.bonus = parseFloat(m[1].replace(/,/g, ''));
+                if (m) bonus = parseFloat(m[1].replace(/,/g, ''));
             }
 
             // 方法 2: 顶栏 #info_block / mybonus 链接附近
             // NexusPHP 顶栏典型结构: <a href="mybonus.php">魔力值</a>: 1,234.5 —— 数字在链接外的文本节点
-            if (!stats.bonus) {
+            if (!Number.isFinite(bonus)) {
                 const scopes = [];
                 const infoBlock = doc.querySelector ? doc.querySelector('#info_block') : null;
                 if (infoBlock) scopes.push(infoBlock);
@@ -1638,7 +1720,7 @@
                     // 以及 GGPT 顶栏 "G值 [使用]: 3,163,332.8"（关键词与数字间隔着方括号链接）
                     const m = text.match(/(?:魔力值|魔力|Karma|Bonus|G\s*值)\s*(?:\[[^\]]{0,8}\]\s*)?[：:：]?\s*[\[(]?\s*([\d,]+(?:\.\d+)?)/i);
                     if (m) {
-                        stats.bonus = parseFloat(m[1].replace(/,/g, ''));
+                        bonus = parseFloat(m[1].replace(/,/g, ''));
                         break;
                     }
                 }
@@ -1647,7 +1729,7 @@
             // 方法 3: 全局扫描兜底 —— 句式优先，防误匹配兑换价格表
             // mybonus 页典型句式: "你现在有 1,234.5 个魔力值"（数字在关键词前）
             // 价格表干扰项: "500 魔力值 = 1GB"、"1GB 需要 500 魔力值"（不能匹配）
-            if (!stats.bonus) {
+            if (!Number.isFinite(bonus)) {
                 const bodyText = ((doc.body || doc.documentElement).textContent || '').replace(/\s+/g, ' ');
                 const candidates = [
                     // GGPT mybonus 正文: "用你的魔力值（当前3,163,332.8）换东东"
@@ -1665,13 +1747,15 @@
                     const m = bodyText.match(p);
                     if (m) {
                         const val = parseFloat(m[1].replace(/,/g, ''));
-                        if (val > 0) {
-                            stats.bonus = val;
+                        if (Number.isFinite(val) && val >= 0) {
+                            bonus = val;
                             break;
                         }
                     }
                 }
             }
+
+            if (Number.isFinite(bonus)) stats.bonus = bonus;
 
             // 做种积分（独立字段，userdetails 页面）
             const seedBonusRow = findRowheadSibling(['做种积分', 'Seeding Points', '做種積分', '保种积分'], doc);
@@ -1720,10 +1804,10 @@
             const stats = Storage.getUserStats();
 
             if (!rules || rules.length === 0) {
-                return { status: 'no-rules', message: '尚未解析晋级规则，请访问 FAQ 页面', needsExchange: false };
+                return { status: 'no-rules', message: '尚未解析晋级规则，请访问 FAQ 页面', messages: ['尚未解析晋级规则，请访问 FAQ 页面'], details: {}, needsExchange: false };
             }
             if (!stats) {
-                return { status: 'no-stats', message: '无法获取用户数据', needsExchange: false };
+                return { status: 'no-stats', message: '无法获取用户数据', messages: ['无法获取用户数据'], details: {}, needsExchange: false };
             }
 
             const result = {
@@ -1733,7 +1817,7 @@
                 nextClass: null,
                 prevClass: null,
                 promotionStatus: null,  // 'met' | 'close' | 'far' | null
-                demotionStatus: null,   // 'safe' | 'warning' | 'danger' | null
+                demotionStatus: null,   // 'safe' | 'warning' | 'danger' | 'exempt' | 'unknown' | null
                 needsExchange: false,
                 exchangeReason: null,
                 exchangeAmount: 0,       // 需要兑换的上传量（字节）
@@ -1750,11 +1834,7 @@
             const classIdentified = statsClassRecognized && currentIdx >= 0;
             const nextRule = currentIdx >= 0 && currentIdx < rules.length - 1 ? rules[currentIdx + 1] : null;
             const prevRule = currentIdx > 0 ? rules[currentIdx - 1] : null;
-
-            // 找到降级规则（比当前等级低的最高等级）—— 等级未识别时不做降级判断，
-            // 否则 classOrder=99 会把所有规则都当作"比当前低"，拿最高等级的阈值误报降级风险
-            const demotionCandidates = rules.filter(r => r.order < stats.classOrder);
-            const demotionRule = classIdentified && demotionCandidates.length > 0 ? demotionCandidates[demotionCandidates.length - 1] : null;
+            const demotionRule = classIdentified ? rules[currentIdx] : null;
 
             // 等级未识别时给出明确提示，而不是误报"最高等级"或"降级风险"
             if (!statsClassRecognized) {
@@ -1764,16 +1844,21 @@
             }
 
             result.nextClass = nextRule;
-            result.prevClass = demotionRule;
+            result.prevClass = prevRule;
 
             // ---- 降级检查 ----
-            if (demotionRule && demotionRule.demotion && demotionRule.demotion.ratioDemote) {
+            const demotionWarning = Storage.getSettings().demotionWarning !== false;
+            if (demotionRule?.isKept) {
+                result.demotionStatus = 'exempt';
+                result.details.demotion = { current: stats.ratio, status: 'exempt' };
+            } else if (Number.isFinite(demotionRule?.demotion?.ratioDemote) &&
+                (Number.isFinite(stats.ratio) || stats.ratio === Infinity)) {
                 const threshold = demotionRule.demotion.ratioDemote;
-                const ratio = stats.ratio === Infinity ? 999 : stats.ratio;
+                const ratio = stats.ratio;
 
                 if (ratio <= threshold) {
                     result.demotionStatus = 'danger';
-                    result.messages.push(`⚠️ 分享率 ${stats.ratio.toFixed(3)} 已低于降级阈值 ${threshold}，有降级风险！`);
+                    if (demotionWarning) result.messages.push(`⚠️ 分享率 ${stats.ratio.toFixed(3)} 已低于降级阈值 ${threshold}，有降级风险！`);
                     result.needsExchange = true;
                     result.exchangeReason = 'demotion';
                     result.exchangeType = 'upload';
@@ -1784,7 +1869,7 @@
                     result.exchangeAmount = Math.max(neededUpload, 0);
                 } else if (ratio <= threshold * 1.15) {
                     result.demotionStatus = 'warning';
-                    result.messages.push(`⚠️ 分享率 ${stats.ratio.toFixed(3)} 接近降级阈值 ${threshold}`);
+                    if (demotionWarning) result.messages.push(`⚠️ 分享率 ${stats.ratio.toFixed(3)} 接近降级阈值 ${threshold}`);
                     result.needsExchange = true;
                     result.exchangeReason = 'demotion-prevent';
                     result.exchangeType = 'upload';
@@ -1794,8 +1879,15 @@
                 } else {
                     result.demotionStatus = 'safe';
                 }
+                result.details.demotion = { threshold, current: stats.ratio, status: result.demotionStatus };
             } else {
-                result.demotionStatus = 'safe';
+                result.demotionStatus = 'unknown';
+                result.details.demotion = {
+                    current: stats.ratio,
+                    status: 'unknown',
+                    reason: !classIdentified ? '等级未识别' : !Number.isFinite(demotionRule.demotion?.ratioDemote)
+                        ? '缺少降级规则，请打开 FAQ' : '分享率未知',
+                };
             }
 
             // ---- 晋级检查 ----
@@ -1876,26 +1968,34 @@
                     // 1) 下载量缺口 → 兑换下载量
                     let downloadGB = 0;
                     if (prom.downloadBytes && stats.downloaded < prom.downloadBytes) {
-                        downloadGB = Math.ceil((prom.downloadBytes - stats.downloaded) / GB);
+                        downloadGB = (prom.downloadBytes - stats.downloaded) / GB;
                     }
                     // 2) 上传量缺口 = max(上传量要求缺口, 分享率要求缺口)
                     //    分享率缺口基于"兑换下载量之后"的下载量计算（兑下载量会拉低分享率）
                     let uploadGB = 0;
                     if (prom.uploadBytes && stats.uploaded < prom.uploadBytes) {
-                        uploadGB = Math.ceil((prom.uploadBytes - stats.uploaded) / GB);
+                        uploadGB = (prom.uploadBytes - stats.uploaded) / GB;
                     }
                     if (prom.ratioReq) {
                         const projectedDownloaded = stats.downloaded + downloadGB * GB;
                         const neededUpload = prom.ratioReq * projectedDownloaded - stats.uploaded;
                         if (neededUpload > 0) {
-                            uploadGB = Math.max(uploadGB, Math.ceil(neededUpload / GB));
+                            uploadGB = Math.max(uploadGB, neededUpload / GB);
                         }
                     }
 
                     if (downloadGB > 0 || uploadGB > 0) {
+                        const projectedDownloaded = stats.downloaded + downloadGB * GB;
+                        const projectedUploaded = stats.uploaded + uploadGB * GB;
                         result.exchangePlan = {
                             downloadGB,
                             uploadGB,
+                            currentUploadedGB: stats.uploaded / GB,
+                            currentDownloadedGB: stats.downloaded / GB,
+                            requiredRatio: prom.ratioReq || 0,
+                            minUploadGB: (prom.uploadBytes || 0) / GB,
+                            minDownloadGB: (prom.downloadBytes || 0) / GB,
+                            projectedRatio: projectedDownloaded > 0 ? projectedUploaded / projectedDownloaded : (projectedUploaded > 0 ? Infinity : 0),
                             blockedByTime: !!blockedByTime,
                             blockedByBonus: !!blockedByBonus,
                             // 注册时间不足允许用户手动确认后提前兑换；做种积分不足仍保持阻止。
@@ -1903,8 +2003,8 @@
                             blocked: !!blockedByBonus,
                         };
                         const parts = [];
-                        if (downloadGB > 0) parts.push(`下载量 ${downloadGB} GB`);
-                        if (uploadGB > 0) parts.push(`上传量 ${uploadGB} GB`);
+                        if (downloadGB > 0) parts.push(`下载量 ${downloadGB.toFixed(2)} GB`);
+                        if (uploadGB > 0) parts.push(`上传量 ${uploadGB.toFixed(2)} GB`);
                         if (blockedByTime) parts.push('（另需注册时间达标）');
                         if (blockedByBonus) parts.push('（另需做种积分达标）');
                         result.messages.push(`🎯 距 "${nextRule.className}" 晋级缺口: ${parts.join(' + ')}`);
@@ -1934,10 +2034,10 @@
             if (result.needsExchange && result.exchangePlan) {
                 const p = result.exchangePlan;
                 const parts = [];
-                if (p.downloadGB > 0) parts.push(`下载量 ${p.downloadGB} GB`);
-                if (p.uploadGB > 0) parts.push(`上传量 ${p.uploadGB} GB`);
+                if (p.downloadGB > 0) parts.push(`下载量 ${p.downloadGB.toFixed(2)} GB`);
+                if (p.uploadGB > 0) parts.push(`上传量 ${p.uploadGB.toFixed(2)} GB`);
                 result.messages.push(`💡 建议兑换: ${parts.join(' + ')}（当前剩余魔力值: ${stats.bonus?.toFixed(0) || '未知'}）`);
-            } else if (result.needsExchange && result.exchangeAmount > 0) {
+            } else if (result.needsExchange && result.exchangeAmount > 0 && demotionWarning) {
                 const amountGB = result.exchangeAmount / (1024 * 1024 * 1024);
                 result.messages.push(`💡 建议兑换 ${amountGB.toFixed(2)} GB 上传量以提升分享率（当前剩余魔力值: ${stats.bonus?.toFixed(0) || '未知'}）`);
             }
@@ -1954,6 +2054,90 @@
     // ============================================================
 
     const BonusExchange = {
+        taskState: { running: false, stopRequested: false, phase: 'idle', type: '', completedRuns: 0, totalRuns: 0, completedGB: 0, cost: 0, waitUntil: 0, reason: '', message: '' },
+        _taskAccount: null,
+        _automatic: false,
+        _taskVersion: null,
+        _taskStopToken: null,
+
+        _setTaskState(patch) {
+            Object.assign(this.taskState, patch);
+            Panel.updateTaskState?.();
+        },
+
+        requestStop() {
+            Storage.set('EXCHANGE_STOP', `${Date.now()}:${Math.random().toString(36).slice(2)}`);
+            this._setTaskState({ stopRequested: true, message: '正在停止；已发出的请求仍需核验' });
+            const settings = Storage.getSettings();
+            Storage.setSettings({ ...settings, autoExchange: false });
+        },
+
+        _stopReason() {
+            if (this.taskState.stopRequested) return '用户已停止兑换';
+            if (Storage.get('EXCHANGE_STOP', null) !== this._taskStopToken) return '用户已从其他页面停止兑换';
+            if (this._taskAccount !== Storage.getAccount()) return '账号已切换，兑换已停止';
+            if (this._automatic) {
+                const settings = Storage.getSettings();
+                if (!settings.autoExchangeAccountId || settings.autoExchangeAccountId !== Storage.getAccount()) return '自动任务所属账号已变化，请重新核对设置后开启';
+                if (!settings.autoExchange || settings.autoExchangeTaskVersion !== this._taskVersion) return '自动任务已关闭或配置已变更';
+            }
+            return '';
+        },
+
+        async _wait(ms) {
+            this._setTaskState({ phase: 'cooldown', waitUntil: Date.now() + ms });
+            let remaining = ms;
+            while (remaining > 0 && !this._stopReason()) {
+                const slice = Math.min(250, remaining);
+                await sleep(slice);
+                remaining -= slice;
+            }
+            this._setTaskState({ waitUntil: 0 });
+            return !this._stopReason();
+        },
+
+        async _runTask(type, run, automatic = false) {
+            if (this.taskState.running) return { success: false, reason: '已有兑换任务正在执行' };
+            if (!globalThis.navigator?.locks?.request) {
+                const result = { success: false, reason: '浏览器不支持跨标签兑换锁，请在支持 Web Locks 的 HTTPS 页面执行' };
+                this._setTaskState({ phase: 'error', reason: result.reason, message: '', result });
+                return result;
+            }
+            const account = Storage.getAccount();
+            if (!account) {
+                const result = { success: false, reason: '未识别登录账号，拒绝兑换' };
+                this._setTaskState({ phase: 'error', reason: result.reason, message: '', result });
+                return result;
+            }
+            const stopToken = Storage.get('EXCHANGE_STOP', null);
+            return navigator.locks.request(`np-exchange:${window.location.origin}`, { ifAvailable: true }, async lock => {
+                if (this.taskState.running) return { success: false, reason: '已有兑换任务正在执行' };
+                if (!lock) {
+                    const result = { success: false, reason: '另一标签页已有兑换任务正在执行' };
+                    this._setTaskState({ phase: 'error', reason: result.reason, message: '', result });
+                    return result;
+                }
+                this._taskAccount = account;
+                this._automatic = automatic;
+                this._taskVersion = Storage.getSettings().autoExchangeTaskVersion;
+                this._taskStopToken = stopToken;
+                this._setTaskState({ running: true, stopRequested: false, phase: 'preparing', type, completedRuns: 0, totalRuns: 0, completedGB: 0, cost: 0, waitUntil: 0, reason: '', message: '', result: null });
+                let result;
+                try {
+                    result = await run();
+                    if (Number.isFinite(result)) result = { success: true, nextDelay: result, idle: true };
+                } catch (error) {
+                    result = { success: false, reason: error.message || '兑换任务异常' };
+                } finally {
+                    result = result || { success: false, reason: '兑换任务未完成' };
+                    if (!result.success && this.taskState.completedRuns > 0) result.partial = true;
+                    result.gb ??= this.taskState.completedGB;
+                    result.cost ??= this.taskState.cost;
+                    this._setTaskState({ running: false, phase: result.idle ? 'idle' : (result.success ? 'success' : (result.partial ? 'partial' : (this._stopReason() || result.cancelled ? 'stopped' : 'error'))), waitUntil: 0, reason: result.reason || '', message: result.message || '', result });
+                }
+                return result;
+            });
+        },
         /** 检查是否在冷却中 */
         isOnCooldown() {
             const last = Storage.getLastExchange();
@@ -1987,9 +2171,9 @@
                 });
                 if (!response.ok) return null;
                 const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
-                const stats = { bonus: 0 };
+                const stats = { bonus: null };
                 UserStats._extractBonus(stats, doc);
-                return Number.isFinite(stats.bonus) && stats.bonus > 0 ? stats.bonus : null;
+                return Number.isFinite(stats.bonus) && stats.bonus >= 0 ? stats.bonus : null;
             } catch (e) {
                 Log.warn('读取服务器当前魔力值失败:', e);
                 return null;
@@ -2000,19 +2184,34 @@
          * GGPT 的 POST 返回页可能仍是提交前的旧余额；必须再发一次禁缓存 GET，
          * 读取服务器最新 G 值后才能判断兑换是否真正完成。
          */
-        async _verifyBonusDeduction(beforeBonus, result, expectedCost = 0) {
-            if (!result.success) return result;
-            if (!Number.isFinite(beforeBonus) || beforeBonus <= 0) {
-                return { success: false, reason: '无法读取兑换前的魔力值，未确认兑换成功' };
+        async _verifyBonusDeduction(beforeBonus, result, expectedCost = 0, verification = {}) {
+            if (!result.success && !result.uncertain) return result;
+            if (!Number.isFinite(beforeBonus) || beforeBonus < 0) {
+                return { success: false, uncertain: true, reason: '无法读取兑换前的魔力值，未确认兑换成功' };
             }
             try {
                 for (let attempt = 0; attempt < 3; attempt++) {
                     const afterBonus = await this._fetchCurrentBonus('np_verify', `${Date.now()}-${attempt}`);
-                    if (afterBonus === null) {
-                        return { success: false, reason: '无法从站点返回页确认魔力值扣减' };
+                    const afterSnapshot = verification.beforeSnapshot ? await this._fetchExchangeSnapshot() : null;
+                    if (verification.beforeSnapshot && String(Storage.getAccount()) !== String(verification.beforeSnapshot.userId)) {
+                        return { success: false, uncertain: true, reason: '核验期间账号已变化，已停止兑换' };
                     }
-                    if (afterBonus < beforeBonus) {
+                    const trafficConfirmed = this._matchesExchangeTraffic(verification.beforeSnapshot, afterSnapshot, verification.tier);
+                    if (trafficConfirmed) {
+                        const deducted = Number.isFinite(afterBonus) ? beforeBonus - afterBonus : null;
+                        const costDelta = deducted === null ? null : deducted - expectedCost;
+                        const stopAfterSuccess = costDelta === null || Math.abs(costDelta) > Math.min(1, expectedCost * 0.01);
+                        return {
+                            ...result, success: true, uncertain: false, cooldown: false,
+                            afterBonus, afterSnapshot, deducted, costDelta,
+                            accountingWarning: costDelta === null || Math.abs(costDelta) > 0.1,
+                            stopAfterSuccess,
+                            reason: stopAfterSuccess ? '传输量已确认兑换完成，但G值扣款异常；已计入进度并停止后续兑换' : '',
+                        };
+                    }
+                    if (Number.isFinite(afterBonus) && afterBonus < beforeBonus) {
                         const deducted = beforeBonus - afterBonus;
+                        if (expectedCost === 0) return { success: false, uncertain: true, afterBonus, reason: '免费档发生余额扣减且流量无法证实，已停止以避免重复兑换' };
                         // 站点余额只显示到 0.1 G，且后台结算可能产生极小残差。
                         // 对 10,000 G 档最多接受 1 G；较低档最多接受 0.2 G，绝不放宽为大额百分比。
                         const tolerance = Math.max(0.2, Math.min(1, Number(expectedCost) * 0.0001));
@@ -2029,61 +2228,202 @@
                         if (accountingWarning) {
                             Log.warn(`站点余额核验存在 ${costDelta.toFixed(1)} G 小额残差，按已完成处理`);
                         }
-                        return { ...result, afterBonus, deducted, costDelta, accountingWarning };
+                        const field = verification.tier?.type === 'download' ? 'downloaded' : 'uploaded';
+                        const before = verification.beforeSnapshot;
+                        const signedDelta = before && afterSnapshot
+                            ? (afterSnapshot[field] - before[field]) * (verification.tier?.effect === 'decrease' ? -1 : 1) : NaN;
+                        const precision = before && afterSnapshot ? Math.max(before[`${field}Precision`], afterSnapshot[`${field}Precision`]) : NaN;
+                        const stopAfterSuccess = Number.isFinite(signedDelta) && Number.isFinite(precision) && signedDelta < -precision;
+                        return {
+                            ...result, success: true, uncertain: false, cooldown: false, afterBonus, afterSnapshot,
+                            deducted, costDelta, accountingWarning, stopAfterSuccess,
+                            reason: stopAfterSuccess ? 'G值扣款已确认，但传输量变化方向不符，已停止后续兑换' : '',
+                        };
                     }
                     if (attempt < 2) await sleep((attempt + 1) * 500);
                 }
                 return {
                     success: false,
-                    cooldown: true,
-                    reason: '站点未扣除魔力值，可能仍在 10 秒兑换冷却中',
+                    uncertain: true,
+                    reason: '无法确认站点扣款或传输量变化，已停止以避免重复兑换',
                 };
             } catch (e) {
                 Log.warn('核验兑换结果失败:', e);
-                return { success: false, reason: '无法核验站点兑换结果' };
+                return { success: false, uncertain: true, reason: '无法核验站点兑换结果，已停止以避免重复兑换' };
             }
         },
 
-        /** 按真实 100 GB 档位估算单类兑换；与实际循环使用完全相同的取整规则。 */
-        _estimateRepeatedCost(parsed, type, targetGB) {
-            const normalizedTarget = Math.max(0, Number(targetGB) || 0);
-            if (!normalizedTarget) {
-                return { success: true, runs: 0, targetGB: 0, actualGB: 0, unitCost: 0, cost: 0 };
+        async _fetchExchangeSnapshot() {
+            const userId = Storage.getAccount();
+            if (!/^\d+$/.test(String(userId)) || Number(userId) <= 0) return null;
+            try {
+                const url = new URL('userdetails.php', window.location.href);
+                url.searchParams.set('id', userId);
+                url.searchParams.set('np_exchange', String(Date.now()));
+                const response = await fetch(url.href, { credentials: 'same-origin', cache: 'no-store' });
+                if (!response.ok || String(Storage.getAccount()) !== String(userId)) return null;
+                const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+                const identity = {};
+                UserStats._extractUserId(identity, doc);
+                if (String(identity.userId) !== String(userId)) return null;
+                const row = findRowheadSibling(['传输', '傳送', 'Transfers'], doc);
+                if (!row) return null;
+                const text = row.textContent.replace(/,/g, '');
+                const snapshot = { userId: String(userId) };
+                for (const [field, pattern] of [
+                    ['uploaded', /(?:上[传傳]量|Uploaded)[\s:：]*([\d.]+)\s*(TB|GB|MB|TiB|GiB|MiB)/i],
+                    ['downloaded', /(?:下[载載]量|Downloaded)[\s:：]*([\d.]+)\s*(TB|GB|MB|TiB|GiB|MiB)/i],
+                ]) {
+                    const match = text.match(pattern);
+                    if (!match) return null;
+                    snapshot[field] = parseSize(match[1], match[2]);
+                    const decimals = (match[1].split('.')[1] || '').length;
+                    snapshot[`${field}Precision`] = parseSize('1', match[2]) * Math.pow(10, -decimals);
+                    if (!Number.isFinite(snapshot[field]) || snapshot[field] < 0 ||
+                        !Number.isFinite(snapshot[`${field}Precision`]) || snapshot[`${field}Precision`] < 0) return null;
+                }
+                return String(Storage.getAccount()) === String(userId) ? snapshot : null;
+            } catch (e) {
+                Log.warn('读取服务器传输量失败:', e);
+                return null;
             }
-            const tier = parsed?.tiers?.find(t => t.type === type && Math.abs(t.gb - 100) < 0.001);
-            if (!tier) {
-                return {
-                    success: false,
-                    reason: `站点没有 100 GB ${type === 'download' ? '下载量' : '上传量'}兑换档位`,
-                };
-            }
-            const runs = Math.ceil(normalizedTarget / 100);
-            return {
-                success: true,
-                runs,
-                targetGB: normalizedTarget,
-                actualGB: runs * 100,
-                unitCost: tier.cost,
-                cost: runs * tier.cost,
-            };
         },
 
-        _estimatePlanCost(parsed, plan) {
-            const upload = this._estimateRepeatedCost(parsed, 'upload', plan?.uploadGB || 0);
-            if (!upload.success) return upload;
-            const download = this._estimateRepeatedCost(parsed, 'download', plan?.downloadGB || 0);
-            if (!download.success) return download;
-            return {
-                success: true,
-                upload,
-                download,
-                totalCost: upload.cost + download.cost,
-                totalRuns: upload.runs + download.runs,
-                totalActualGB: upload.actualGB + download.actualGB,
-            };
+        _matchesExchangeTraffic(before, after, tier) {
+            if (!before || !after || !tier || before.userId !== after.userId || String(Storage.getAccount()) !== String(before.userId)) return false;
+            if (!['upload', 'download'].includes(tier.type) || !['increase', 'decrease'].includes(tier.effect)) return false;
+            const field = tier.type === 'upload' ? 'uploaded' : 'downloaded';
+            const expected = Number(tier.gb) * Math.pow(1024, 3);
+            const precision = Math.max(before[`${field}Precision`], after[`${field}Precision`]);
+            if (!Number.isFinite(expected) || expected <= 0 || !Number.isFinite(precision) || precision >= expected / 2) return false;
+            if (!Number.isFinite(before[field]) || !Number.isFinite(after[field])) return false;
+            const delta = (after[field] - before[field]) * (tier.effect === 'decrease' ? -1 : 1);
+            return delta > 0 && Math.abs(delta - expected) <= precision + 1;
         },
 
-        _estimateCache: null,
+        /** 无界动态规划：先最少 G 值，再最少超兑，最后最少请求。 */
+        _estimateRepeatedCost(parsed, type, targetGB, opts = {}) {
+            const target = Number(targetGB);
+            if (!Number.isFinite(target) || target < 0) return { success: false, reason: '无效的目标兑换量' };
+            const costScale = 1000000;
+            const empty = { success: true, type, effect: opts.effect || 'increase', runs: 0, targetGB: target, actualGB: 0, deltaGB: 0, unitCost: 0, cost: 0, costUnits: 0, costScale, steps: [] };
+            if (!target && !opts.allCandidates) return empty;
+            const known = (parsed?.tiers || []).filter(t => t.type === type && t.priceKnown === true && Number.isFinite(t.cost) && t.cost >= 0 && Number.isFinite(t.gb) && t.gb > 0 && ['increase', 'decrease'].includes(t.effect));
+            const effects = [...new Set(known.map(t => t.effect))];
+            const effect = opts.effect || (type === 'upload' ? 'increase' : effects.length === 1 ? effects[0] : null);
+            if (!effect) return { success: false, reason: effects.length > 1 ? '下载量有增加与减免两种方向，请明确选择后兑换' : '没有价格和方向均明确的下载量档位' };
+            const tiers = known.filter(t => t.effect === effect);
+            if (!tiers.length) return { success: false, blocked: true, reason: `没有价格明确的${type === 'download' ? '下载量' : '上传量'}${effect === 'decrease' ? '减免' : '增加'}档位` };
+            const tierCosts = tiers.map(t => {
+                const [mantissa, exponent = '0'] = String(t.cost).split('e');
+                const [whole, fraction = ''] = mantissa.split('.');
+                const precision = fraction.length - Number(exponent);
+                return precision > 6 ? NaN : Number(whole + fraction) * (10 ** (6 - precision));
+            });
+            if (tierCosts.some(cost => !Number.isSafeInteger(cost))) return { success: false, reason: '档位金额精度超过六位小数或安全整数范围，无法精确规划' };
+            const cap = opts.maxActualGB === undefined ? Infinity : Number(opts.maxActualGB);
+            if (!(cap >= target)) return { success: false, reason: '目标超过本次实际兑换量上限' };
+            let scale = 1;
+            while (scale < 1e6 && tiers.some(t => Math.abs(t.gb * scale - Math.round(t.gb * scale)) > 1e-7)) scale *= 10;
+            if (tiers.some(t => !Number.isSafeInteger(Math.round(t.gb * scale)) || Math.abs(t.gb * scale - Math.round(t.gb * scale)) > 1e-7)) return { success: false, reason: '档位精度超出精确规划范围，未生成近似方案' };
+            const gcd = (a, b) => { while (b) { const r = a % b; a = b; b = r; } return a; };
+            const divisor = tiers.map(t => Math.round(t.gb * scale)).reduce(gcd);
+            const units = tiers.map(t => Math.round(t.gb * scale) / divisor);
+            const unitGB = divisor / scale;
+            const minimum = Math.ceil(target / unitGB - 1e-10);
+            const maximum = Math.min(Math.ceil(target / unitGB - 1e-10) + Math.max(...units), Math.floor(cap / unitGB + 1e-10));
+            if (!Number.isSafeInteger(Math.max(...tierCosts) * Math.floor(maximum / Math.min(...units)))) return { success: false, reason: '方案总金额超过精确整数范围，无法精确规划' };
+            const budget = opts.budget || { remaining: 5000000 };
+            const operations = (maximum + 1) * tiers.length;
+            if (!Number.isSafeInteger(maximum) || maximum > 200000 || operations > budget.remaining) return { success: false, reason: '方案复杂度过大，无法在安全计算范围内求出精确最优解' };
+            budget.remaining -= operations;
+            const costs = new Float64Array(maximum + 1).fill(Infinity);
+            const runs = new Uint32Array(maximum + 1);
+            const previous = new Int32Array(maximum + 1).fill(-1);
+            costs[0] = 0;
+            for (let amount = 1; amount <= maximum; amount++) {
+                for (let index = 0; index < tiers.length; index++) {
+                    const from = amount - units[index];
+                    if (from < 0 || !Number.isFinite(costs[from])) continue;
+                    const cost = costs[from] + tierCosts[index];
+                    const count = runs[from] + 1;
+                    if (cost < costs[amount] || (cost === costs[amount] && count < runs[amount])) {
+                        costs[amount] = cost;
+                        runs[amount] = count;
+                        previous[amount] = index;
+                    }
+                }
+            }
+            const candidates = [];
+            let best = -1;
+            for (let amount = minimum; amount <= maximum; amount++) {
+                if (!Number.isFinite(costs[amount])) continue;
+                if (opts.allCandidates) candidates.push(amount);
+                if (best < 0 || costs[amount] < costs[best] || (costs[amount] === costs[best] && (amount < best || (amount === best && runs[amount] < runs[best])))) best = amount;
+            }
+            if (best < 0) return { success: false, reason: '现有档位无法在实际兑换量上限内满足目标' };
+            const selected = opts.allCandidates ? candidates : [best];
+            const reconstructionCost = selected.reduce((sum, amount) => sum + runs[amount], 0);
+            if (reconstructionCost > budget.remaining) return { success: false, reason: '方案复杂度过大，无法在安全计算范围内求出精确最优解' };
+            budget.remaining -= reconstructionCost;
+            const details = selected.map(amount => {
+                const counts = new Map();
+                for (let remaining = amount; remaining > 0;) {
+                    const index = previous[remaining];
+                    counts.set(index, (counts.get(index) || 0) + 1);
+                    remaining -= units[index];
+                }
+                const steps = [...counts].map(([index, count]) => ({ tier: tiers[index], count }));
+                const actualGB = amount * divisor / scale;
+                const hundred = tiers.filter(t => t.gb === 100).sort((a, b) => a.cost - b.cost)[0];
+                const baselineUnits = hundred ? Math.ceil(target / 100) * tierCosts[tiers.indexOf(hundred)] : null;
+                const baseline100Cost = baselineUnits !== null && Number.isSafeInteger(baselineUnits) ? baselineUnits / costScale : null;
+                return { success: true, type, effect, targetGB: target, actualGB, deltaGB: effect === 'decrease' ? -actualGB : actualGB, cost: costs[amount] / costScale, costUnits: costs[amount], costScale, runs: runs[amount], steps, unitCost: steps[0]?.tier.cost || 0, baseline100Cost, savings: baseline100Cost === null ? null : (baselineUnits - costs[amount]) / costScale };
+            });
+            return opts.allCandidates ? { success: true, candidates: details } : details[0];
+        },
+
+        _estimatePlanCost(parsed, plan, opts = {}) {
+            if (plan?.blocked) return { success: false, blocked: true, reason: '非流量晋级条件未达标，不能执行晋级兑换' };
+            const budget = { remaining: 5000000 };
+            const cap = opts.maxActualGB === undefined ? Infinity : Number(opts.maxActualGB);
+            const downloadTarget = Math.max(0, Number(plan?.downloadGB) || 0);
+            const zeroDownload = this._estimateRepeatedCost(parsed, 'download', 0, { effect: 'increase' });
+            let candidates = [zeroDownload];
+            if (downloadTarget > 0) {
+                const downloads = this._estimateRepeatedCost(parsed, 'download', downloadTarget, { effect: 'increase', allCandidates: true, maxActualGB: cap, budget });
+                if (!downloads.success) return downloads;
+                candidates = downloads.candidates;
+            }
+            const coupled = Number.isFinite(plan?.currentDownloadedGB) && Number.isFinite(plan?.currentUploadedGB);
+            let best = null;
+            let lastFailure = null;
+            for (const download of candidates) {
+                const uploadTarget = coupled
+                    ? Math.max(0, (plan.minUploadGB || 0) - plan.currentUploadedGB, (plan.requiredRatio || 0) * (plan.currentDownloadedGB + download.deltaGB) - plan.currentUploadedGB)
+                    : Math.max(0, Number(plan?.uploadGB) || 0);
+                const upload = this._estimateRepeatedCost(parsed, 'upload', uploadTarget, { effect: 'increase', maxActualGB: cap - download.actualGB, budget });
+                if (!upload.success) {
+                    if (upload.reason.includes('复杂度') || upload.reason.includes('精度') || upload.reason.includes('精确整数')) return upload;
+                    lastFailure = upload;
+                    continue;
+                }
+                const totalCostUnits = upload.costUnits + download.costUnits;
+                if (!Number.isSafeInteger(totalCostUnits)) return { success: false, reason: '联合方案总金额超过精确整数范围，无法精确规划' };
+                const candidate = { success: true, upload, download, totalCost: totalCostUnits / upload.costScale, totalCostUnits, costScale: upload.costScale, totalRuns: upload.runs + download.runs, totalActualGB: upload.actualGB + download.actualGB, optimizationScope: 'increase-only' };
+                if (!best || candidate.totalCostUnits < best.totalCostUnits || (candidate.totalCostUnits === best.totalCostUnits && (candidate.totalActualGB < best.totalActualGB || (candidate.totalActualGB === best.totalActualGB && candidate.totalRuns < best.totalRuns)))) best = candidate;
+            }
+            if (!best) return lastFailure || { success: false, reason: '没有满足全部晋级条件的兑换方案' };
+            const hundredDownload = downloadTarget > 0 ? Math.ceil(downloadTarget / 100) * 100 : 0;
+            const hundredUploadTarget = coupled ? Math.max(0, (plan.minUploadGB || 0) - plan.currentUploadedGB, (plan.requiredRatio || 0) * (plan.currentDownloadedGB + hundredDownload) - plan.currentUploadedGB) : Math.max(0, Number(plan?.uploadGB) || 0);
+            const hundredTiers = { tiers: (parsed?.tiers || []).filter(t => t.gb === 100) };
+            const baselineUpload = this._estimateRepeatedCost(hundredTiers, 'upload', hundredUploadTarget, { effect: 'increase' });
+            const baselineDownload = this._estimateRepeatedCost(hundredTiers, 'download', downloadTarget, { effect: 'increase' });
+            const baselineUnits = baselineUpload.success && baselineDownload.success ? baselineUpload.costUnits + baselineDownload.costUnits : null;
+            best.baseline100Cost = baselineUnits !== null && Number.isSafeInteger(baselineUnits) ? baselineUnits / best.costScale : null;
+            best.savings = best.baseline100Cost === null ? null : (baselineUnits - best.totalCostUnits) / best.costScale;
+            return best;
+        },
 
         /** 读取站点当前档位，供面板展示晋级方案预计魔力值。 */
         async estimatePromotionPlan(evaluation = RuleEngine.evaluate()) {
@@ -2091,32 +2431,28 @@
             if (!plan || (!plan.uploadGB && !plan.downloadGB)) {
                 return { success: false, reason: '当前没有需要兑换的流量缺口' };
             }
-            const knownBonus = Math.round(Number(Storage.getUserStats()?.bonus) || 0);
-            const cacheKey = `${window.location.hostname}:${plan.uploadGB || 0}:${plan.downloadGB || 0}:${knownBonus}`;
-            if (this._estimateCache
-                && this._estimateCache.key === cacheKey
-                && Date.now() - this._estimateCache.time < 30000) {
-                return this._estimateCache.value;
-            }
             const parsed = await this._getTiers();
             if (!parsed) return { success: false, reason: '无法读取站点兑换档位' };
             const estimate = this._estimatePlanCost(parsed, plan);
             const value = {
                 ...estimate,
-                pageBonus: parsed.pageBonus || 0,
+                pageBonus: parsed.pageBonus ?? null,
                 plan,
             };
-            this._estimateCache = { key: cacheKey, time: Date.now(), value };
             return value;
         },
 
-        async estimateManual(gb, type) {
+        async estimateManual(gb, type, opts = {}) {
             const parsed = await this._getTiers();
             if (!parsed) return { success: false, reason: '无法读取站点兑换档位' };
-            const plan = type === 'download'
-                ? { uploadGB: 0, downloadGB: gb }
-                : { uploadGB: gb, downloadGB: 0 };
-            return { ...this._estimatePlanCost(parsed, plan), pageBonus: parsed.pageBonus || 0, parsed };
+            const stats = Storage.getUserStats() || {};
+            const knownEffects = [...new Set(parsed.tiers.filter(t => t.type === type && t.priceKnown && ['increase', 'decrease'].includes(t.effect)).map(t => t.effect))];
+            const effect = opts.effect || (knownEffects.length === 1 ? knownEffects[0] : undefined);
+            const maxActualGB = effect === 'decrease' ? Math.min(opts.maxActualGB ?? Infinity, (stats.downloaded || 0) / (1024 ** 3)) : opts.maxActualGB;
+            const detail = this._estimateRepeatedCost(parsed, type, gb, { ...opts, effect, maxActualGB });
+            if (!detail.success) return detail;
+            const empty = this._estimateRepeatedCost(parsed, type === 'upload' ? 'download' : 'upload', 0);
+            return { success: true, upload: type === 'upload' ? detail : empty, download: type === 'download' ? detail : empty, totalCost: detail.cost, totalRuns: detail.runs, totalActualGB: detail.actualGB, baseline100Cost: detail.baseline100Cost, savings: detail.savings, pageBonus: parsed.pageBonus ?? null, parsed, detail };
         },
 
         /**
@@ -2124,9 +2460,13 @@
          * 不再被"无需兑换"拦截——只要存在流量缺口就会执行
          */
         async executeExchange(opts = {}) {
+            return this._runTask('promotion', () => this._executePromotion(opts));
+        },
+
+        async _executePromotion(opts) {
             Log.info('开始执行兑换（晋级计划驱动）...');
 
-            const stats = await UserStats.collect();   // 先刷新流量与魔力值，避免按旧状态生成计划
+            const stats = await UserStats.collect({ forceDetailsRefresh: true });
             const evaluation = RuleEngine.evaluate();
             if (!evaluation.needsExchange) {
                 const why = evaluation.promotionStatus === 'met'
@@ -2141,83 +2481,92 @@
 
             const GB = 1024 * 1024 * 1024;
             const plan = evaluation.exchangePlan
-                || { downloadGB: 0, uploadGB: Math.ceil((evaluation.exchangeAmount || 0) / GB) };
-            const estimate = this._estimatePlanCost(parsed, plan);
+                || { downloadGB: 0, uploadGB: (evaluation.exchangeAmount || 0) / GB };
+            const estimate = this._estimatePlanCost(parsed, plan, opts);
             if (!estimate.success) return estimate;
 
-            if (plan.requiresTimeConfirmation) {
+            {
                 const confirmationContext = {
                     evaluation,
                     plan,
                     estimate,
-                    currentBonus: parsed.pageBonus || stats.bonus,
+                    currentBonus: parsed.pageBonus ?? stats.bonus,
+                    minBonusKeep: Math.max(0, Number(Storage.getSettings().autoExchangeMinBonusKeep) || 0),
+                    projectedRatio: (stats.downloaded + estimate.download.deltaGB * GB) > 0 ? (stats.uploaded + estimate.upload.deltaGB * GB) / (stats.downloaded + estimate.download.deltaGB * GB) : Infinity,
                 };
-                if (typeof opts.confirmTimeUnmet !== 'function') {
+                this._setTaskState({ phase: 'confirming', totalRuns: estimate.totalRuns });
+                if (typeof opts.confirmExchange !== 'function') {
                     return {
                         success: false,
                         confirmationRequired: true,
-                        reason: '注册时间尚未达标，需要用户确认后才能提前兑换',
+                        reason: '晋级兑换需要用户确认实际数量和费用',
                         ...confirmationContext,
                     };
                 }
-                const confirmed = await opts.confirmTimeUnmet(confirmationContext);
+                const confirmed = await opts.confirmExchange(confirmationContext);
                 if (!confirmed) {
                     return {
                         success: false,
                         cancelled: true,
-                        reason: '用户取消了注册时间未达标时的提前兑换',
+                        reason: '用户取消了兑换',
                         estimate,
                     };
                 }
             }
 
             const done = [];
-            let confirmedBonus = parsed.pageBonus || stats.bonus;
+            const completed = { uploadGB: 0, downloadGB: 0, cost: 0 };
+            let confirmedBonus = parsed.pageBonus ?? stats.bonus;
             // 必须先补上传量，再补下载量；否则下载会先拉低分享率。
-            if (plan.uploadGB > 0) {
-                const r = await this._exchangeRepeated(parsed, 'upload', plan.uploadGB, confirmedBonus, opts);
-                if (!r.success) return r;
+            if (estimate.upload.runs > 0) {
+                const r = await this._exchangeRepeated(parsed, 'upload', estimate.upload.targetGB, confirmedBonus, { ...opts, detail: estimate.upload });
+                completed.uploadGB += r.gb || 0;
+                completed.cost += r.cost || 0;
+                if (!r.success) return { ...r, ...completed, partial: completed.uploadGB > 0 };
                 confirmedBonus = r.afterBonus;
-                done.push(`上传量 ${r.gb} GB(-${r.cost} 魔力值)`);
+                done.push(`上传量 ${r.gb} GB(-${formatInteger(r.cost)} 魔力值)`);
             }
             // 上传成功并经过站点冷却后，才兑换下载量。
-            if (plan.downloadGB > 0) {
-                const r = await this._exchangeRepeated(parsed, 'download', plan.downloadGB, confirmedBonus, opts);
+            if (estimate.download.runs > 0) {
+                const r = await this._exchangeRepeated(parsed, 'download', estimate.download.targetGB, confirmedBonus, { ...opts, detail: estimate.download });
+                completed.downloadGB += r.gb || 0;
+                completed.cost += r.cost || 0;
                 if (!r.success) {
-                    return done.length
-                        ? { success: true, partial: true, message: done.join(' + ') + `；下载量兑换失败: ${r.reason}` }
-                        : r;
+                    return { ...r, ...completed, success: false, partial: completed.uploadGB + completed.downloadGB > 0, message: done.join(' + ') + `；下载量兑换失败: ${r.reason}` };
                 }
                 confirmedBonus = r.afterBonus;
-                done.push(`下载量 ${r.gb} GB(-${r.cost} 魔力值)`);
+                done.push(`下载量 ${r.gb} GB(-${formatInteger(r.cost)} 魔力值)`);
             }
 
-            Storage.setUserStats({ ...stats, bonus: confirmedBonus });
-            return { success: true, message: done.join(' + '), plan, estimatedCost: estimate.totalCost };
+            return { success: true, ...completed, afterBonus: confirmedBonus, message: done.join(' + '), plan, estimatedCost: estimate.totalCost };
         },
 
-        /**
-         * 固定使用 100 GB 档位循环到目标量。目标不是 100 的整数倍时向上取整。
-         * 每轮成功后等待站点冷却；冷却拒绝最多自动重试两次。
-         */
+        /** 执行已确认的档位组合；不确定的提交结果绝不重试。 */
         async _exchangeRepeated(parsed, type, targetGB, beforeBonus, opts = {}) {
             const typeName = type === 'download' ? '下载量' : '上传量';
-            const tier = parsed.tiers.find(t => t.type === type && Math.abs(t.gb - 100) < 0.001);
-            if (!tier) return { success: false, reason: `站点没有 100 GB ${typeName}兑换档位` };
-
-            const totalRuns = Math.ceil(Math.max(0, Number(targetGB) || 0) / 100);
+            const detail = opts.detail || this._estimateRepeatedCost(parsed, type, targetGB, opts);
+            if (!detail.success) return detail;
+            if (detail.actualGB > (opts.maxActualGB ?? Infinity)) return { success: false, reason: '实际兑换量超过本次上限，未提交任何兑换' };
+            if (detail.type !== type || detail.targetGB !== Number(targetGB) || (opts.effect && opts.effect !== detail.effect) || !detail.steps.every(step => step.tier.type === type && step.tier.priceKnown === true && step.tier.effect === detail.effect && Number.isInteger(step.count) && step.count > 0)) return { success: false, reason: '已确认方案与兑换目标不一致' };
+            const totalRuns = detail.runs;
             if (!totalRuns) return { success: false, reason: '无效的目标兑换量' };
             let currentBonus = beforeBonus;
             let totalCost = 0;
             let completedRuns = 0;
-
+            let completedGB = 0;
+            const stopped = () => ({ success: false, stopped: true, partial: completedRuns > 0, gb: completedGB, deltaGB: detail.effect === 'decrease' ? -completedGB : completedGB, cost: totalCost, afterBonus: currentBonus, reason: this._stopReason() });
+            this._setTaskState({ type, totalRuns: Math.max(this.taskState.totalRuns, this.taskState.completedRuns + totalRuns) });
+            let stepIndex = 0;
+            let stepRuns = 0;
             for (let i = 0; i < totalRuns; i++) {
+                const tier = detail.steps[stepIndex].tier;
                 let retries = 0;
                 while (true) {
+                    if (this._stopReason()) return stopped();
                     const waitMs = this.getCooldownRemaining();
                     if (waitMs > 0) {
                         opts.onProgress?.({ phase: 'cooldown', completedRuns, totalRuns, waitMs, type });
-                        await sleep(waitMs + 250);
+                        if (!await this._wait(waitMs + 250)) return stopped();
                     }
 
                     // 估算页与当前页面都可能是旧 DOM；每批提交前以服务器余额作唯一基准。
@@ -2226,54 +2575,74 @@
                         return {
                             success: false,
                             partial: completedRuns > 0,
-                            gb: completedRuns * 100,
+                            gb: completedGB,
                             cost: totalCost,
                             afterBonus: currentBonus,
                             reason: '无法读取提交前的服务器魔力值，已停止以避免误兑换',
                         };
                     }
                     currentBonus = freshBonus;
+                    if (this._stopReason()) return stopped();
 
-                    const minBonusKeep = Math.max(0, Number(opts.minBonusKeep) || 0);
+                    const minBonusKeep = Math.max(0, Number(Storage.getSettings().autoExchangeMinBonusKeep) || 0);
                     if (tier.cost > currentBonus - minBonusKeep) {
                         return {
                             success: false,
                             partial: completedRuns > 0,
-                            gb: completedRuns * 100,
+                            gb: completedGB,
                             cost: totalCost,
                             afterBonus: currentBonus,
                             reason: `魔力值不足（下一次需 ${tier.cost}，当前 ${currentBonus.toFixed(1)}，保留 ${minBonusKeep}）`,
                         };
                     }
 
+                    const beforeSnapshot = await this._fetchExchangeSnapshot();
+                    if (tier.effect === 'decrease' && (!Number.isFinite(beforeSnapshot?.downloaded) || beforeSnapshot.downloaded < tier.gb * (1024 ** 3))) return { ...stopped(), reason: '无法确认当前下载量足够减免，已停止' };
+                    if (this._stopReason()) return stopped();
+                    this._setTaskState({ phase: 'submitting', waitUntil: 0 });
+                    const submitted = await AutoExchange._submitTier(parsed, tier);
+                    this._setTaskState({ phase: 'verifying' });
                     const result = await this._verifyBonusDeduction(
                         currentBonus,
-                        await AutoExchange._submitTier(parsed, tier),
-                        tier.cost
+                        submitted,
+                        tier.cost,
+                        { beforeSnapshot, tier }
                     );
                     if (result.success) {
                         currentBonus = result.afterBonus;
                         totalCost += Number.isFinite(result.deducted) ? result.deducted : tier.cost;
                         completedRuns++;
+                        completedGB += tier.gb;
+                        stepRuns++;
+                        if (stepRuns === detail.steps[stepIndex].count) { stepIndex++; stepRuns = 0; }
+                        this._setTaskState({ completedRuns: this.taskState.completedRuns + 1, completedGB: this.taskState.completedGB + tier.gb, cost: this.taskState.cost + (Number.isFinite(result.deducted) ? result.deducted : tier.cost) });
+                        if (this._taskAccount !== Storage.getAccount()) return { ...stopped(), reason: '账号已切换，已完成兑换未写入新账号缓存' };
                         Storage.setLastExchange(Date.now());
 
                         const stored = Storage.getUserStats() || {};
                         const GB = 1024 * 1024 * 1024;
                         const updated = { ...stored, bonus: currentBonus };
-                        if (type === 'upload') updated.uploaded = (stored.uploaded || 0) + 100 * GB;
-                        else updated.downloaded = (stored.downloaded || 0) + 100 * GB;
-                        if (updated.downloaded > 0) updated.ratio = updated.uploaded / updated.downloaded;
+                        const deltaGB = tier.effect === 'decrease' ? -tier.gb : tier.gb;
+                        if (type === 'upload') updated.uploaded = (stored.uploaded || 0) + deltaGB * GB;
+                        else updated.downloaded = (stored.downloaded || 0) + deltaGB * GB;
+                        if (Number.isFinite(result.afterSnapshot?.uploaded) && Number.isFinite(result.afterSnapshot?.downloaded)) {
+                            updated.uploaded = result.afterSnapshot.uploaded;
+                            updated.downloaded = result.afterSnapshot.downloaded;
+                        }
+                        updated.ratio = updated.downloaded > 0 ? updated.uploaded / updated.downloaded : Infinity;
                         Storage.setUserStats(updated);
+                        if (this._stopReason()) return stopped();
 
                         opts.onProgress?.({
-                            phase: 'success', completedRuns, totalRuns, gb: completedRuns * 100, type,
+                            phase: 'success', completedRuns, totalRuns, gb: completedGB, type,
                             accountingWarning: result.accountingWarning,
                         });
-                        Log.info(`循环兑换进度: ${typeName} ${completedRuns}/${totalRuns}（${completedRuns * 100} GB）`);
+                        Log.info(`循环兑换进度: ${typeName} ${completedRuns}/${totalRuns}（${completedGB} GB）`);
+                        if (result.stopAfterSuccess || result.stopAfterVerification) return { ...stopped(), reason: result.reason || '已确认本次兑换，但核验提示停止后续兑换' };
                         break;
                     }
 
-                    if (result.cooldown && retries < 2) {
+                    if (result.cooldown && !result.uncertain && retries < 2) {
                         retries++;
                         Storage.setLastExchange(Date.now());
                         Log.warn(`站点冷却拒绝，等待后重试（${retries}/2）`);
@@ -2282,7 +2651,7 @@
                     return {
                         ...result,
                         partial: completedRuns > 0,
-                        gb: completedRuns * 100,
+                        gb: completedGB,
                         cost: totalCost,
                     };
                 }
@@ -2290,7 +2659,8 @@
 
             return {
                 success: true,
-                gb: completedRuns * 100,
+                gb: completedGB,
+                deltaGB: detail.effect === 'decrease' ? -completedGB : completedGB,
                 cost: totalCost,
                 type,
                 runs: completedRuns,
@@ -2302,14 +2672,22 @@
          * 手动兑换：指定 GB 数和类型。使用后台请求并核验余额，避免 DOM 点击后虚报成功。
          */
         async executeManual(gb, type = 'upload', opts = {}) {
-            gb = parseFloat(gb);
-            if (!gb || gb <= 0) return { success: false, reason: '无效的兑换量' };
+            return this._runTask(type, () => this._executeManual(gb, type, opts));
+        },
 
-            const stats = await UserStats.collect();   // 刷新魔力值
+        async _executeManual(gb, type, opts) {
+            gb = parseFloat(gb);
+            if (!Number.isFinite(gb) || gb <= 0 || !['upload', 'download'].includes(type)) return { success: false, reason: '无效的兑换量或类型' };
+
+            const stats = await UserStats.collect({ forceDetailsRefresh: true });
             const parsed = opts.parsed || await this._getTiers();
             if (!parsed) return { success: false, reason: '未找到兑换档位（无法解析 mybonus 页面）' };
 
-            return await this._exchangeRepeated(parsed, type, gb, parsed.pageBonus || stats.bonus, opts);
+            const detail = opts.detail || this._estimateRepeatedCost(parsed, type, gb, opts);
+            if (!detail.success) return detail;
+            const effect = opts.effect || detail.effect;
+            const maxActualGB = effect === 'decrease' ? Math.min(opts.maxActualGB ?? Infinity, (stats.downloaded || 0) / (1024 ** 3)) : opts.maxActualGB;
+            return await this._exchangeRepeated(parsed, type, gb, parsed.pageBonus ?? stats.bonus, { ...opts, effect, detail, maxActualGB });
         },
 
         /** 获取兑换档位与当前余额：优先禁缓存 GET，失败时才回退到当前 mybonus 页面。 */
@@ -2336,36 +2714,6 @@
             }
         },
 
-        /**
-         * 按类型兑换一个档位
-         * 选档策略: 预算内 ≥targetGB 的最小档；都不够大则用能负担的最大档
-         */
-        async _exchangeOneTier(parsed, type, targetGB, opts = {}) {
-            const stats = Storage.getUserStats();
-            const budget = Math.max(0, (stats?.bonus || 0) - (opts.keepBonus || 0));
-            const typeName = type === 'download' ? '下载量' : '上传量';
-
-            const pool = parsed.tiers.filter(t => t.type === type);
-            if (!pool.length) {
-                return { success: false, reason: `站点没有${typeName}兑换档位` };
-            }
-            const affordable = pool.filter(t => t.cost <= budget);
-            if (!affordable.length) {
-                const minCost = Math.min(...pool.map(t => t.cost));
-                return { success: false, reason: `魔力值不足（${typeName}最低档需 ${minCost}，当前 ${budget.toFixed(0)}）` };
-            }
-            let tier = affordable.filter(t => t.gb >= targetGB).sort((a, b) => a.gb - b.gb)[0];
-            if (!tier) tier = affordable.slice().sort((a, b) => b.gb - a.gb)[0];
-
-            Log.info(`将兑换 ${tier.gb} GB ${typeName}，消耗 ${tier.cost} 魔力值（目标 ${targetGB} GB）`);
-
-            // 后台 POST（不跳转页面）；调用者必须再核验返回页余额后才能提示成功。
-            const r = await AutoExchange._submitTier(parsed, tier);
-            if (r.success) {
-                return { success: true, gb: tier.gb, cost: tier.cost, type, method: 'xhr', responseText: r.responseText };
-            }
-            return { success: false, reason: r.reason };
-        },
     };
 
     // ============================================================
@@ -2403,20 +2751,34 @@
 
         /** 检查条件并视情况执行自动兑换 */
         async checkAndRun() {
-            if (this._running) return 1000;
+            if (this._running || BonusExchange.taskState.running) return 1000;
             const settings = Storage.getSettings();
-            if (!settings.autoExchange) return 60000;           // 总开关（默认关）
+            if (!settings.autoExchange) return 60000;
+            if (!settings.autoExchangeAccountId || settings.autoExchangeAccountId !== Storage.getAccount()) {
+                const reason = '自动任务所属账号已变化，请重新核对设置后开启';
+                Storage.setSettings({ ...settings, autoExchange: false });
+                BonusExchange._setTaskState({ phase: 'idle', reason, message: '', result: { success: false, reason } });
+                return 60000;
+            }
+            const result = await BonusExchange._runTask('automatic', () => this._checkAndRun(), true);
+            return Number.isFinite(result?.nextDelay) ? result.nextDelay : 60000;
+        },
+
+        async _checkAndRun() {
+            const settings = Storage.getSettings();
+            if (BonusExchange._stopReason()) return { success: false, reason: BonusExchange._stopReason(), nextDelay: 60000 };
+            if (!settings.autoExchange) return { success: true, idle: true, reason: '自动兑换已关闭', nextDelay: 60000 };
 
             // 按量完成模式使用站点冷却，不能被旧版的一小时全局冷却拦住。
             if (settings.autoExchangeMode !== 'amount' && BonusExchange.isOnCooldown()) {
-                return Math.min(60000, Math.max(1000, BonusExchange.getCooldownRemaining()));
+                return { success: true, idle: true, reason: '等待站点兑换冷却', nextDelay: Math.min(60000, Math.max(1000, BonusExchange.getCooldownRemaining())) };
             }
 
             if (settings.autoExchangeMode !== 'amount') {
                 const intervalMin = settings.autoExchangeIntervalMin || 60;
                 const last = Storage.getLastExchange();
                 if (last && Date.now() - last < intervalMin * 60000) {
-                    return Math.min(60000, Math.max(1000, intervalMin * 60000 - (Date.now() - last)));
+                    return { success: true, idle: true, reason: '等待下次间隔', nextDelay: Math.min(60000, Math.max(1000, intervalMin * 60000 - (Date.now() - last))) };
                 }
             }
 
@@ -2425,71 +2787,85 @@
                 const stats = await UserStats.collect();
                 if (!stats.bonus || stats.bonus <= 0) {
                     Log.warn('自动兑换: 魔力值未知或为 0，跳过本次');
-                    return 60000;
+                    return { success: true, idle: true, reason: '余额不足或未知', nextDelay: 60000 };
                 }
 
                 if (settings.autoExchangeMode === 'amount') {
                     return await this._runAmountExchange(settings, stats);
                 }
 
-                // 计算兑换目标：promotion 用晋级计划（下载+上传两轮），fixed 用定额
-                /** @type {Array<{type:string, gb:number}>} */
-                const jobs = [];
+                const maxGB = Number(settings.autoExchangeMaxGBPerRun);
+                if (!Number.isFinite(maxGB) || maxGB <= 0) return { success: false, reason: '本次上限须大于 0 GB，未提交兑换' };
+                const parsed = await BonusExchange._getTiers();
+                if (!parsed) return { success: false, reason: '无法读取本站兑换档位' };
+                let estimate;
                 if (settings.autoExchangeMode === 'fixed') {
                     const gb = Math.max(0, settings.autoExchangeFixedGB || 0);
-                    if (gb >= 1) jobs.push({ type: settings.autoExchangeFixedType === 'download' ? 'download' : 'upload', gb });
+                    const type = settings.autoExchangeFixedType === 'download' ? 'download' : 'upload';
+                    if (!gb || gb > maxGB) return { success: false, reason: '定额须大于 0 GB 且不能超过本次上限' };
+                    const detail = BonusExchange._estimateRepeatedCost(parsed, type, gb, { maxActualGB: maxGB });
+                    if (!detail.success) return detail;
+                    estimate = { [type]: detail, totalRuns: detail.runs };
                 } else {
                     const evaluation = RuleEngine.evaluate();
-                    if (!evaluation.needsExchange) return;
+                    if (!evaluation.needsExchange) return { success: true, idle: true, reason: evaluation.messages?.[0] || '当前无流量缺口，无需兑换', nextDelay: 60000 };
                     const plan = evaluation.exchangePlan
                         || { downloadGB: 0, uploadGB: Math.ceil((evaluation.exchangeAmount || 0) / (1024 * 1024 * 1024)) };
                     if (plan.requiresTimeConfirmation) {
                         Log.warn('自动兑换: 注册时间尚未达标，必须由用户在面板中确认，跳过本次');
-                        return 60000;
+                        return { success: true, idle: true, reason: '注册时间尚未达标，请手动确认提前兑换', nextDelay: 60000 };
                     }
-                    if (plan.uploadGB > 0) jobs.push({ type: 'upload', gb: plan.uploadGB });
-                    if (plan.downloadGB > 0) jobs.push({ type: 'download', gb: plan.downloadGB });
+                    estimate = BonusExchange._estimatePlanCost(parsed, plan);
+                    if (!estimate.success) return { ...estimate, idle: true, nextDelay: 60000 };
                 }
-                if (!jobs.length) return 60000;
-
-                const maxGB = settings.autoExchangeMaxGBPerRun || 100;
                 let remainingRunLimit = maxGB;
                 const done = [];
-                for (let i = 0; i < jobs.length && remainingRunLimit > 0; i++) {
-                    const job = jobs[i];
-                    const jobGB = Math.min(job.gb, remainingRunLimit);
-                    Log.info(`自动兑换触发: ${job.type} ${jobGB} GB（模式: ${settings.autoExchangeMode || 'promotion'}）`);
-                    const result = await this._backgroundExchange(job.type, jobGB, stats, settings);
+                for (const type of ['upload', 'download']) {
+                    const detail = estimate[type];
+                    if (!detail?.runs) continue;
+                    const steps = [];
+                    let actualGB = 0, cost = 0, runs = 0;
+                    for (const step of detail.steps) {
+                        const count = Math.min(step.count, Math.floor((remainingRunLimit - actualGB + 1e-8) / step.tier.gb));
+                        if (count <= 0) break;
+                        steps.push({ tier: step.tier, count });
+                        actualGB += count * step.tier.gb;
+                        cost += count * step.tier.cost;
+                        runs += count;
+                        if (count < step.count) break;
+                    }
+                    if (!runs) return { success: false, partial: done.length > 0, reason: '本次上限不足以容纳下一档；未提交后续兑换' };
+                    const limited = { ...detail, steps, actualGB, cost, runs, deltaGB: detail.deltaGB < 0 ? -actualGB : actualGB, unitCost: steps[0].tier.cost };
+                    const result = await BonusExchange._exchangeRepeated(parsed, type, actualGB, stats.bonus, { detail: limited, maxActualGB: remainingRunLimit });
                     if (result.success) {
-                        done.push(`${job.type === 'download' ? '下载量' : '上传量'} ${result.gb} GB(-${result.cost})`);
+                        done.push(`${type === 'download' ? (limited.deltaGB < 0 ? '减少下载' : '增加下载') : '增加上传'} ${result.gb} GB(-${formatInteger(result.cost)})`);
                         remainingRunLimit -= result.gb;
                         stats.bonus = result.afterBonus;
-                        Storage.setUserStats({ ...Storage.getUserStats(), bonus: result.afterBonus });
                     } else {
                         Log.warn('自动兑换失败:', result.reason);
                         showNotification(`⚠️ 自动兑换失败: ${result.reason}`, 'warning', 5000);
-                        break;
+                        return result;
                     }
-                    // 站点限制 10 秒一次，两轮之间等待一个冷却周期加缓冲。
-                    if (i < jobs.length - 1 && remainingRunLimit > 0) {
-                        await sleep(CONFIG.EXCHANGE_COOLDOWN + 1000);
-                    }
+                    if (actualGB + 1e-8 < detail.actualGB) return { success: false, partial: true, reason: '已达到本次上限；剩余计划将在下次检查时重算' };
                 }
                 if (done.length) {
                     showNotification(`✅ 自动兑换成功: ${done.join(' + ')}`, 'success', 6000);
                     Panel.update();
                 }
-                return 60000;
+                return { success: true, message: done.join(' + '), nextDelay: 60000 };
             } catch (e) {
                 Log.error('自动兑换异常:', e);
-                return 60000;
+                return { success: false, reason: e.message || '自动兑换异常', nextDelay: 60000 };
             } finally {
                 this._running = false;
             }
         },
 
         _tierKey(tier) {
-            return `${tier.type}:${tier.value}`;
+            const form = tier.submission || {};
+            return JSON.stringify([tier.type, tier.effect, tier.gb, tier.cost, tier.value,
+                form.tierFieldName || 'option', form.action || 'mybonus.php', form.method || 'post',
+                form.submitName || '', form.submitValue || '']);
         },
 
         _detectCooldownSeconds(doc) {
@@ -2516,16 +2892,18 @@
         },
 
         _extractPageBonus(doc) {
-            const pageStats = { bonus: 0 };
+            const pageStats = { bonus: null };
             UserStats._extractBonus(pageStats, doc);
-            return Number.isFinite(pageStats.bonus) && pageStats.bonus > 0 ? pageStats.bonus : null;
+            return Number.isFinite(pageStats.bonus) && pageStats.bonus >= 0 ? pageStats.bonus : null;
         },
 
         _pauseAmountExchange(settings, reason) {
-            Storage.setSettings({ ...settings, autoExchange: false });
+            const current = Storage.getSettings();
+            if (BonusExchange._taskAccount === Storage.getAccount() && current.autoExchangeAccountId === settings.autoExchangeAccountId && current.autoExchangeTaskVersion === settings.autoExchangeTaskVersion) Storage.setSettings({ ...current, autoExchange: false });
+            BonusExchange._setTaskState({ reason, message: reason });
             Log.warn(`自动按量兑换已暂停: ${reason}`);
             showNotification(`⚠️ 自动按量兑换已暂停：${reason}`, 'warning', 7000);
-            return 60000;
+            return { success: false, reason, nextDelay: 60000 };
         },
 
         /**
@@ -2552,7 +2930,9 @@
             if (!parsed?.tiers?.length) {
                 return this._pauseAmountExchange(settings, '未在 mybonus 页面找到兑换档位');
             }
-            const beforeBonus = this._extractPageBonus(doc);
+            const beforeBonus = await BonusExchange._fetchCurrentBonus();
+            if (BonusExchange._stopReason()) return { success: false, stopped: true, reason: BonusExchange._stopReason() };
+            if (beforeBonus === null) return this._pauseAmountExchange(settings, '无法确认服务器当前余额');
 
             const cooldownSeconds = this._configuredCooldownSeconds(settings, doc);
             if (!cooldownSeconds) {
@@ -2560,47 +2940,67 @@
             }
             const last = Storage.getLastExchange();
             const waitMs = last ? cooldownSeconds * 1000 - (Date.now() - last) : 0;
-            if (waitMs > 0) return waitMs + 250;
+            if (waitMs > 0) return { success: true, idle: true, reason: '等待站点兑换冷却', nextDelay: waitMs + 250 };
 
             const tier = parsed.tiers.find(t =>
                 this._tierKey(t) === settings.autoExchangeAmountTierKey
                 && (t.type === 'upload' || t.type === 'download')
+                && (t.type !== 'upload' || t.effect === 'increase')
+                && t.priceKnown && t.effect !== 'unknown'
                 && Math.abs(t.gb - 100) < 0.001
             );
             if (!tier) {
                 return this._pauseAmountExchange(settings, '所选 100 GB 档位已不在本站兑换页面中');
             }
-            const keepBonus = Math.max(0, Number(settings.autoExchangeMinBonusKeep) || 0);
-            const budget = Math.max(0, (stats.bonus || 0) - keepBonus);
+            const keepBonus = Math.max(0, Number(Storage.getSettings().autoExchangeMinBonusKeep) || 0);
+            const budget = Math.max(0, beforeBonus - keepBonus);
             if (tier.cost > budget) {
                 return this._pauseAmountExchange(settings, `魔力值不足以兑换所选档位（需 ${tier.cost}，可用 ${budget.toFixed(1)}）`);
             }
+            const beforeSnapshot = await BonusExchange._fetchExchangeSnapshot();
+            if (BonusExchange._stopReason()) return { success: false, stopped: true, reason: BonusExchange._stopReason() };
+            if (tier.type === 'download' && tier.effect === 'decrease' && (!Number.isFinite(beforeSnapshot?.downloaded) || beforeSnapshot.downloaded < tier.gb * 1024 ** 3)) {
+                return this._pauseAmountExchange(settings, '无法确认当前下载量足够执行本站下载减免');
+            }
 
             Log.info(`自动按量兑换: ${tier.type} ${tier.gb} GB，剩余目标 ${remainingGB} GB`);
+            BonusExchange._setTaskState({ phase: 'submitting', type: tier.type, totalRuns: Math.ceil(remainingGB / 100) });
+            const submitted = await this._submitTier(parsed, tier);
+            BonusExchange._setTaskState({ phase: 'verifying' });
             const result = await BonusExchange._verifyBonusDeduction(
                 beforeBonus,
-                await this._submitTier(parsed, tier),
-                tier.cost
+                submitted,
+                tier.cost,
+                { beforeSnapshot, tier }
             );
             if (!result.success) {
                 if (result.cooldown) {
                     Log.warn('站点仍处于兑换冷却，等待下一轮调度');
-                    return cooldownSeconds * 1000 + 250;
+                    return { success: true, idle: true, reason: '等待站点兑换冷却', nextDelay: cooldownSeconds * 1000 + 250 };
                 }
                 return this._pauseAmountExchange(settings, result.reason || '站点拒绝了兑换请求');
             }
 
-            Storage.setLastExchange(Date.now());
             const nextRemainingGB = Math.max(0, remainingGB - tier.gb);
             const completedGB = Math.max(0, Number(settings.autoExchangeAmountCompletedGB) || 0) + tier.gb;
-            const nextSettings = {
-                ...settings,
-                autoExchange: nextRemainingGB > 0,
-                autoExchangeAmountRemainingGB: nextRemainingGB,
-                autoExchangeAmountCompletedGB: completedGB,
-            };
-            Storage.setSettings(nextSettings);
-            Storage.setUserStats({ ...stats, bonus: result.afterBonus });
+            if (BonusExchange._taskAccount !== Storage.getAccount()) return { success: false, partial: true, gb: tier.gb, cost: result.deducted ?? tier.cost, reason: '账号已切换，已完成兑换未写入新账号缓存' };
+            Storage.setLastExchange(Date.now());
+            const current = Storage.getSettings();
+            if (current.autoExchangeAccountId === settings.autoExchangeAccountId && current.autoExchangeTaskVersion === settings.autoExchangeTaskVersion) {
+                Storage.setSettings({ ...current, autoExchange: current.autoExchange && nextRemainingGB > 0 && !result.stopAfterSuccess, autoExchangeAmountRemainingGB: nextRemainingGB, autoExchangeAmountCompletedGB: completedGB });
+            }
+            const stored = Storage.getUserStats() || {};
+            const updated = { ...stored, bonus: result.afterBonus };
+            const field = tier.type === 'download' ? 'downloaded' : 'uploaded';
+            updated[field] = Math.max(0, (stored[field] || 0) + (tier.effect === 'decrease' ? -1 : 1) * tier.gb * 1024 ** 3);
+            if (Number.isFinite(result.afterSnapshot?.uploaded) && Number.isFinite(result.afterSnapshot?.downloaded)) {
+                updated.uploaded = result.afterSnapshot.uploaded;
+                updated.downloaded = result.afterSnapshot.downloaded;
+            }
+            updated.ratio = updated.downloaded > 0 ? updated.uploaded / updated.downloaded : (updated.uploaded > 0 ? Infinity : 0);
+            Storage.setUserStats(updated);
+            BonusExchange._setTaskState({ completedRuns: 1, totalRuns: Math.ceil(remainingGB / 100), completedGB: tier.gb, cost: result.deducted ?? tier.cost });
+            if (result.stopAfterSuccess) return { success: false, partial: true, gb: tier.gb, cost: result.deducted ?? tier.cost, reason: result.reason || '本档已完成，但余额变化异常，已停止后续兑换' };
 
             if (nextRemainingGB > 0) {
                 showNotification(`✅ 自动按量兑换：已兑换 ${tier.gb} GB，剩余目标 ${nextRemainingGB} GB`, 'success', 5000);
@@ -2608,7 +3008,8 @@
                 showNotification(`✅ 自动按量兑换完成：实际兑换 ${completedGB} GB`, 'success', 7000);
             }
             Panel.update();
-            return cooldownSeconds * 1000 + 250;
+            const stopped = BonusExchange.taskState.stopRequested || Storage.get('EXCHANGE_STOP', null) !== BonusExchange._taskStopToken;
+            return { success: !stopped, partial: stopped, gb: tier.gb, cost: result.deducted ?? tier.cost, nextDelay: cooldownSeconds * 1000 + 250, reason: stopped ? '用户已停止兑换，当前已提交轮次完成' : '' };
         },
 
         /**
@@ -2618,164 +3019,77 @@
          * @param {number} targetGB 目标 GB 数
          */
         async _backgroundExchange(type, targetGB, stats, settings) {
-            const resp = await fetch('mybonus.php', { credentials: 'same-origin' });
-            if (!resp.ok) return { success: false, reason: `mybonus.php HTTP ${resp.status}` };
-            const html = await resp.text();
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-
-            const parsed = this._parseExchangeTiers(doc);
-            if (!parsed || !parsed.tiers.length) {
-                return { success: false, reason: '未在 mybonus 页面找到兑换档位' };
-            }
-
-            // 所有自动路径固定使用 100 GB 档，避免误选更差汇率的小档。
-            const keepBonus = settings.autoExchangeMinBonusKeep || 0;
-            const budget = Math.max(0, (stats.bonus || 0) - keepBonus);
-            const pool = parsed.tiers.filter(t => t.type === type && Math.abs(t.gb - 100) < 0.001);
-            if (!pool.length) {
-                return { success: false, reason: `站点没有 100 GB ${type === 'download' ? '下载量' : '上传量'}兑换档位` };
-            }
-            const affordable = pool.filter(t => t.cost <= budget);
-            if (!affordable.length) {
-                return { success: false, reason: `魔力值预算不足（当前 ${stats.bonus.toFixed(1)}，保留 ${keepBonus}）` };
-            }
-            const tier = affordable[0];
-
-            const result = await BonusExchange._verifyBonusDeduction(
-                stats.bonus,
-                await this._submitTier(parsed, tier),
-                tier.cost
-            );
-            if (result.success) {
-                Storage.setLastExchange(Date.now());
-                return { success: true, gb: tier.gb, cost: tier.cost, afterBonus: result.afterBonus };
-            }
-            return { success: false, reason: result.reason, cooldown: result.cooldown };
+            if (!Number.isFinite(targetGB) || targetGB <= 0 || targetGB > Number(settings.autoExchangeMaxGBPerRun)) return { success: false, reason: '自动兑换目标须大于 0 GB 且不超过上限' };
+            const parsed = await BonusExchange._getTiers();
+            if (!parsed) return { success: false, reason: '未在 mybonus 页面找到兑换档位' };
+            return BonusExchange._exchangeRepeated(parsed, type, targetGB, parsed.pageBonus, { maxActualGB: settings.autoExchangeMaxGBPerRun });
         },
 
         /**
-         * 从 mybonus 页面文档解析"上传量"兑换档位
-         * 支持两种结构:
-         *   A) 标准 NexusPHP: 单个 form + <select name="option"> 下拉档位
-         *   B) GGPT 风格: 每档一个独立 form + <input type="hidden" name="option" value="N">
-         *      + 标题 <h1>1.0 GB上传量</h1> + 纯数字价格列
-         * 返回 { tiers, tierFieldName, action, method, submitName, submitValue, extraFields, selectEl? }
+         * 收集下拉档位及独立表单档位，保留各自提交参数和可验证价格。
          */
         _parseExchangeTiers(doc) {
-            // ---- 结构 A: select 下拉档位 ----
-            for (const form of doc.querySelectorAll('form')) {
-                const select = form.querySelector('select');
-                if (!select) continue;
-
-                const tiers = [];
-                for (const opt of select.querySelectorAll('option')) {
-                    const tier = this._parseTierText(opt.textContent || '', opt.value);
-                    if (tier) tiers.push(tier);
-                }
-
-                if (tiers.length) {
-                    const submitBtn = form.querySelector('input[type="submit"], button[type="submit"]');
-                    return {
-                        tiers,
-                        tierFieldName: select.name || 'option',
-                        action: form.getAttribute('action') || 'mybonus.php',
-                        method: (form.getAttribute('method') || 'post').toLowerCase(),
-                        submitName: submitBtn ? (submitBtn.name || '') : 'submit',
-                        submitValue: submitBtn ? (submitBtn.value || '') : '',
-                        extraFields: Array.from(form.querySelectorAll('input[type="hidden"]'))
-                            .filter(i => i.name && i.name !== (select.name || 'option'))
-                            .map(i => ({ name: i.name, value: i.value })),
-                        selectEl: doc === document ? select : null,
-                        formEl: doc === document ? form : null,
-                    };
-                }
-            }
-
-            // ---- 结构 B: 每档独立 form（GGPT）----
             const tiers = [];
-            let formInfo = null;
-            for (const form of doc.querySelectorAll('form')) {
-                const hidden = form.querySelector('input[type="hidden"][name="option"]');
-                if (!hidden || hidden.value === '') continue;
-
-                const tier = this._parseTierText(form.textContent || '', hidden.value);
-                if (!tier) continue;
-
-                // 价格: form 内 td.rowfollow 中的纯数字列（GGPT 价格独立成列，如 "300"、"10,000"）
-                for (const td of form.querySelectorAll('td.rowfollow')) {
-                    const t = (td.textContent || '').trim().replace(/,/g, '');
-                    if (/^\d+(?:\.\d+)?$/.test(t)) {
-                        tier.cost = parseFloat(t);
-                        break;
-                    }
-                }
-                if (doc === document) tier.formEl = form;
-                tiers.push(tier);
-
-                if (!formInfo) {
-                    const submitBtn = form.querySelector('input[type="submit"], button[type="submit"]');
-                    formInfo = {
-                        action: form.getAttribute('action') || 'mybonus.php',
-                        method: (form.getAttribute('method') || 'post').toLowerCase(),
-                        submitName: submitBtn ? (submitBtn.name || '') : 'submit',
-                        submitValue: submitBtn ? (submitBtn.value || '') : '',
-                    };
-                }
-            }
-            if (tiers.length) {
+            const submissionFor = (form, scope, fieldName) => {
+                const controls = Array.from(new Set([
+                    ...Array.from(form.elements || []),
+                    ...scope.querySelectorAll('input, button'),
+                ])).filter(control => !control.disabled && (!control.form || control.form === form));
+                const submit = controls.find(control => control.type === 'submit');
                 return {
-                    tiers,
-                    tierFieldName: 'option',
-                    ...formInfo,
-                    extraFields: [],
+                    tierFieldName: fieldName,
+                    action: form.getAttribute('action') || 'mybonus.php',
+                    method: (form.getAttribute('method') || 'post').toLowerCase(),
+                    submitName: submit ? (submit.name || '') : '',
+                    submitValue: submit ? (submit.value || '') : '',
+                    extraFields: controls.filter(control => control.type === 'hidden' && control.name && control.name !== fieldName)
+                        .map(control => ({ name: control.name, value: control.value })),
                 };
+            };
+            for (const select of doc.querySelectorAll('select')) {
+                if (select.disabled) continue;
+                const form = select.form || select.closest('form');
+                if (!form) continue;
+                const scope = select.closest('tr') || form;
+                const submission = submissionFor(form, scope, select.name || 'option');
+                const contextNode = scope.cloneNode(true);
+                for (const control of contextNode.querySelectorAll('select,input,button')) control.remove();
+                const context = contextNode.textContent || '';
+                for (const option of select.options) {
+                    if (option.disabled || option.value === '') continue;
+                    const tier = this._parseTierText(option.textContent || '', option.value, context);
+                    if (tier) tiers.push({ ...tier, submission });
+                }
             }
 
-            // GGPT 的原始 HTML 把 form 直接放在 tr 内，属于无效表格结构。
-            // 浏览器会自动关闭 form，导致 hidden option 和 submit 按钮成为 tr 的子元素。
-            // 因此不能只从 form 内找 option，需按包含 option 的表格行恢复档位。
-            const rowTiers = [];
-            let rowFormInfo = null;
-            const exchangeForms = Array.from(doc.querySelectorAll('form[action*="action=exchange"]'));
             for (const hidden of doc.querySelectorAll('input[type="hidden"][name="option"]')) {
-                if (hidden.value === '') continue;
+                if (hidden.disabled || hidden.value === '') continue;
                 const row = hidden.closest('tr');
-                if (!row) continue;
-
-                // 不使用整行文本：左侧项目编号会与 "1.0 GB" 连在一起，
-                // 使 1.0 GB 被误读为 11.0 GB。优先读取容量标题或简介单元格。
-                const tierSource = row.querySelector('h1')
-                    || Array.from(row.querySelectorAll('td')).find(td =>
-                        /(\d+(?:\.\d+)?)\s*(?:GB|GiB|TB|TiB)\s*(?:上传|下载|upload|download)/i.test(td.textContent || '')
-                    );
-                const tier = this._parseTierText(tierSource ? tierSource.textContent : '', hidden.value);
+                // 无效 table/form HTML 会把控件移出 form；只恢复当前行，不借用其他档位表单。
+                const form = hidden.form || hidden.closest('form') || (row && row.querySelector('form'));
+                if (!form || form.querySelector('select')) continue;
+                const scope = row || form;
+                const cells = row ? Array.from(row.cells) : Array.from(form.querySelectorAll('td'));
+                const sourceCell = cells.find(cell => this._parseTierText(cell.textContent || '', hidden.value));
+                const source = (sourceCell || scope).querySelector('h1, h2, h3') || sourceCell || scope;
+                const tier = this._parseTierText(source.textContent || '', hidden.value, scope.textContent || '');
                 if (!tier) continue;
-
-                const priceCell = Array.from(row.querySelectorAll('td.rowfollow'))
-                    .find(td => /^\d+(?:\.\d+)?$/.test((td.textContent || '').trim().replace(/,/g, '')));
-                if (priceCell) tier.cost = parseFloat((priceCell.textContent || '').trim().replace(/,/g, ''));
-                rowTiers.push(tier);
-
-                if (!rowFormInfo) {
-                    const rowForm = row.querySelector('form[action*="action=exchange"]') || exchangeForms[0];
-                    const submitBtn = row.querySelector('input[type="submit"], button[type="submit"]');
-                    rowFormInfo = {
-                        action: rowForm ? (rowForm.getAttribute('action') || 'mybonus.php') : 'mybonus.php',
-                        method: rowForm ? (rowForm.getAttribute('method') || 'post').toLowerCase() : 'post',
-                        submitName: submitBtn ? (submitBtn.name || '') : 'submit',
-                        submitValue: submitBtn ? (submitBtn.value || '') : '',
-                    };
+                const description = this._parseTierText((sourceCell || scope).textContent || '', hidden.value);
+                if (!tier.priceKnown && description && description.priceKnown) {
+                    tier.cost = description.cost;
+                    tier.priceKnown = true;
                 }
+                // 编号位于简介前，价格只从简介后不含控件的纯数字列读取。
+                const priceCell = sourceCell && cells.slice(cells.indexOf(sourceCell) + 1).find(cell =>
+                    !cell.querySelector('input, select, button') && /^\d[\d,]*(?:\.\d+)?$/.test((cell.textContent || '').trim()));
+                if (priceCell) {
+                    tier.cost = Number(priceCell.textContent.trim().replace(/,/g, ''));
+                    tier.priceKnown = Number.isFinite(tier.cost);
+                }
+                tier.submission = submissionFor(form, scope, hidden.name);
+                tiers.push(tier);
             }
-            if (rowTiers.length) {
-                return {
-                    tiers: rowTiers,
-                    tierFieldName: 'option',
-                    ...rowFormInfo,
-                    extraFields: [],
-                };
-            }
-            return null;
+            return tiers.length ? { tiers } : null;
         },
 
         /**
@@ -2783,7 +3097,7 @@
          * 容量后紧邻"上传"→ upload，紧邻"下载"→ download；其余（邀请/头衔/H&R）返回 null
          * 文本例: "1 GB 上传量 - 100 魔力值"、"1.0 GB上传量 ..."、"10.0 GB 下载量 ..."
          */
-        _parseTierText(rawText, value) {
+        _parseTierText(rawText, value, context = '') {
             const text = String(rawText).replace(/\s+/g, ' ').trim();
 
             // 容量 + 类型（紧邻判断，排除"GB 下载量"混入上传档等）
@@ -2793,11 +3107,20 @@
             let gb = parseFloat(m[1]);
             if (/^T/i.test(m[2])) gb *= 1024;
 
-            // 文本内显式价格（"100 魔力值"）；没有则按 500/GB 估算（结构 B 会从价格列覆盖）
-            const costM = text.match(/(\d+(?:\.\d+)?)\s*(?:魔力值|魔力|积分|points?|Karma)/i);
-            const cost = costM ? parseFloat(costM[1]) : gb * 500;
+            const costM = text.match(/(\d[\d,]*(?:\.\d+)?)\s*(?:魔力值|魔力|积分|G值|G(?![a-z])|points?\b|Karma\b)/i);
+            const cost = costM ? Number(costM[1].replace(/,/g, '')) : null;
+            const directionText = `${text} ${context}`.replace(/\s+/g, ' ');
+            const subject = type === 'download' ? '(?:下载|下載|download(?:ed)?)' : '(?:上传|上傳|upload(?:ed)?)';
+            const modifier = '(?:\\s|你的|您的|你|您|的|your\\s+|the\\s+|total\\s+)*(?:\\d+(?:\\.\\d+)?\\s*(?:GiB|GB|TiB|TB)\\s*)?';
+            const auxiliary = '(?:量|amount|traffic|data)?\\s*(?:(?:则|則|会|會|将|將|可|以|被)|(?:will|is|are|be|can|may)\\s*)*';
+            const nextSubject = `(?!${modifier}(?:上传|上傳|下载|下載|upload|download))`;
+            const decreaseVerb = '(?:减少|減少|减免|減免|扣除|降低|reduce[sd]?(?![a-z])|decrease[sd]?(?![a-z])|subtract(?![a-z])|remove[sd]?(?![a-z]))';
+            const increaseVerb = '(?:增加|增长|增長|添加|increase[sd]?(?![a-z])|adds?(?![a-z]))';
+            const decrease = new RegExp(`${decreaseVerb}${modifier}${subject}|${subject}\\s*${auxiliary}${decreaseVerb}${nextSubject}`, 'i').test(directionText);
+            const increase = new RegExp(`${increaseVerb}${modifier}${subject}|${subject}\\s*${auxiliary}${increaseVerb}${nextSubject}`, 'i').test(directionText);
+            const effect = decrease && increase ? 'unknown' : decrease ? 'decrease' : (increase || type === 'upload' ? 'increase' : 'unknown');
 
-            return { value, gb, cost, type, text };
+            return { value, gb, cost, priceKnown: cost !== null && Number.isFinite(cost), type, effect, text };
         },
 
         /**
@@ -2805,14 +3128,27 @@
          * action 可能是 "?action=exchange"（GGPT）——基址必须取 mybonus.php 而非当前页
          */
         async _submitTier(parsed, tier) {
+            const stopReason = BonusExchange._stopReason();
+            if (!BonusExchange.taskState.running || stopReason) return { success: false, stopped: true, reason: stopReason || '没有持有兑换任务锁' };
+            const submission = tier.submission || parsed;
             const postData = new URLSearchParams();
-            postData.set(parsed.tierFieldName, tier.value);
-            for (const f of parsed.extraFields) postData.set(f.name, f.value);
-            if (parsed.submitName) postData.set(parsed.submitName, parsed.submitValue);
+            for (const f of submission.extraFields || []) postData.append(f.name, f.value);
+            postData.set(submission.tierFieldName || 'option', tier.value);
+            if (submission.submitName) postData.set(submission.submitName, submission.submitValue);
 
             const baseUrl = new URL('mybonus.php', window.location.href).href;
-            const submitUrl = new URL(parsed.action, baseUrl).href;
-            const method = parsed.method || 'post';
+            let submitUrl;
+            try {
+                const target = new URL(submission.action || 'mybonus.php', baseUrl);
+                if (target.origin !== window.location.origin || !/^https?:$/.test(target.protocol) || target.username || target.password) {
+                    return { success: false, reason: '拒绝向站外地址提交兑换' };
+                }
+                submitUrl = target.href;
+            } catch (_) {
+                return { success: false, reason: '兑换地址无效' };
+            }
+            const method = (submission.method || 'post').toLowerCase();
+            if (method !== 'post' && method !== 'get') return { success: false, reason: '兑换提交方式无效' };
             const requestUrl = method === 'get'
                 ? `${submitUrl}${submitUrl.includes('?') ? '&' : '?'}${postData.toString()}`
                 : submitUrl;
@@ -2857,6 +3193,7 @@
     const Panel = {
         panel: null,
         isMinimized: false,
+        taskTimer: null,
 
         /** 初始化面板 */
         init() {
@@ -2870,39 +3207,44 @@
 
             panel.innerHTML = `
                 <div id="np-panel-header">
-                    <span id="np-panel-title">⚡ NP 晋级助手</span>
-                    <button id="np-panel-toggle">−</button>
+                    <span id="np-panel-title">NP 晋级助手</span>
+                    <button id="np-panel-toggle" title="收起面板" aria-label="收起面板" aria-expanded="true">−</button>
                 </div>
                 <div id="np-panel-body">
                     <div class="np-section" id="np-section-status">
-                        <div class="np-section-title">📊 状态概览</div>
+                        <div class="np-section-title">账号状态</div>
                         <div id="np-status-content">加载中...</div>
                     </div>
                     <div class="np-section" id="np-section-rules">
-                        <div class="np-section-title">📋 晋级信息</div>
+                        <div class="np-section-title">下一等级</div>
                         <div id="np-rules-content">加载中...</div>
                     </div>
                     <div class="np-section" id="np-section-actions">
+                        <div id="np-auto-state"></div>
+                        <div id="np-task-status" class="np-task" role="status" aria-live="polite" hidden></div>
+                        <button class="np-btn danger" id="np-btn-stop" hidden>停止后续兑换</button>
                         <div style="display:flex;gap:4px;flex-wrap:wrap;">
-                            <button class="np-btn primary" id="np-btn-refresh">🔄 刷新</button>
-                            <button class="np-btn success" id="np-btn-exchange">🎯 晋级兑换</button>
-                            <button class="np-btn" id="np-btn-faq">📖 FAQ</button>
-                            <button class="np-btn" id="np-btn-settings">⚙️ 设置</button>
+                            <button class="np-btn" id="np-btn-refresh">刷新</button>
+                            <button class="np-btn primary" id="np-btn-exchange">晋级兑换</button>
+                            <button class="np-btn" id="np-btn-faq">FAQ</button>
+                            <button class="np-btn" id="np-btn-settings">设置</button>
+                            <button class="np-btn" id="np-btn-calculator">魔力计算</button>
                         </div>
                         <div id="np-promotion-estimate" style="display:none;margin-top:6px;padding:5px 6px;border:1px solid #3a3a4e;border-radius:4px;color:#b8c7e8;font-size:11px;line-height:1.5;"></div>
                         <div style="margin-top:8px;padding-top:7px;border-top:1px solid #3a3a4e;">
                             <div style="margin-bottom:4px;color:#b8c7e8;font-size:12px;">手动兑换</div>
-                            <div style="display:grid;grid-template-columns:76px minmax(0,1fr) 100px;gap:4px;align-items:end;">
+                            <div style="display:grid;grid-template-columns:76px minmax(0,1fr) 88px;gap:8px;align-items:end;">
                                 <label style="display:block;font-size:11px;color:#a9a9b5;">总量（GB）
-                                    <input id="np-manual-gb" type="number" min="100" step="100" placeholder="100" title="任务总量；固定按 100 GB 档循环，非整百向上取整" style="width:100%;margin-top:2px;padding:4px;box-sizing:border-box;background:#222;border:1px solid #444;color:#e0e0e0;border-radius:4px;font-size:12px;">
+                                    <input id="np-manual-gb" type="number" inputmode="decimal" min="0.001" step="any" placeholder="100" title="按本站已知价格计算最低总成本组合" style="width:100%;margin-top:2px;padding:4px;box-sizing:border-box;background:#222;border:1px solid #444;color:#e0e0e0;border-radius:4px;font-size:12px;">
                                 </label>
                                 <label style="display:block;font-size:11px;color:#a9a9b5;">兑换类型
                                     <select id="np-manual-type" style="width:100%;margin-top:2px;padding:4px;background:#222;border:1px solid #444;color:#e0e0e0;border-radius:4px;font-size:12px;">
                                         <option value="upload">上传量</option>
-                                        <option value="download">下载量</option>
+                                        <option value="download-increase">增加下载</option>
+                                        <option value="download-decrease">减少下载</option>
                                     </select>
                                 </label>
-                                <button class="np-btn" id="np-btn-manual-exchange" title="按输入数量立即兑换" style="height:28px;white-space:nowrap;">⚡ 立即兑换</button>
+                                <button class="np-btn" id="np-btn-manual-exchange" title="核对费用后执行兑换" style="white-space:nowrap;">核对兑换</button>
                             </div>
                         </div>
                     </div>
@@ -2926,6 +3268,7 @@
 
             // 初始更新
             this.update();
+            this.taskTimer = setInterval(() => this.updateTaskState(), 1000);
         },
 
         /** 绑定事件 */
@@ -2940,6 +3283,9 @@
                         body.style.display = this.isMinimized ? 'none' : 'block';
                     }
                     toggle.textContent = this.isMinimized ? '+' : '−';
+                    toggle.title = this.isMinimized ? '展开面板' : '收起面板';
+                    toggle.setAttribute('aria-label', toggle.title);
+                    toggle.setAttribute('aria-expanded', String(!this.isMinimized));
                 });
             }
 
@@ -2952,6 +3298,8 @@
                         await UserStats.collect({ forceDetailsRefresh: true });
                         this.update();
                         showNotification('状态已刷新', 'info', 2000);
+                    } catch (error) {
+                        showNotification(`刷新失败：${error.message || error}`, 'error');
                     } finally {
                         refreshBtn.disabled = false;
                     }
@@ -2962,21 +3310,17 @@
             const exchangeBtn = document.getElementById('np-btn-exchange');
             if (exchangeBtn) {
                 exchangeBtn.addEventListener('click', async () => {
+                    const restoreFocus = document.activeElement === exchangeBtn;
                     exchangeBtn.disabled = true;
                     try {
                         const result = await BonusExchange.executeExchange({
-                            confirmTimeUnmet: confirmTimeUnmetExchange,
-                            onProgress: ({ phase, completedRuns, totalRuns, type }) => {
-                                const typeName = type === 'download' ? '下载' : '上传';
-                                exchangeBtn.textContent = phase === 'cooldown'
-                                    ? `⏳ ${typeName}等待 ${completedRuns}/${totalRuns}`
-                                    : `⏳ ${typeName} ${completedRuns}/${totalRuns}`;
-                            },
+                            confirmExchange: confirmPromotionExchange,
+                            onProgress: () => this.updateTaskState(),
                         });
                         if (result.success) {
                             showNotification(`✅ 兑换完成: ${result.message || '成功'}`, 'success', 6000);
                         } else if (result.cancelled) {
-                            showNotification('已取消提前兑换', 'info', 3000);
+                            showNotification('已取消兑换', 'info', 3000);
                         } else {
                             showNotification(`兑换未完成: ${result.reason || '未知错误'}`, 'warning', 6000);
                         }
@@ -2985,8 +3329,11 @@
                         showNotification(`兑换异常: ${e.message || e}`, 'error', 6000);
                     } finally {
                         exchangeBtn.disabled = false;
-                        exchangeBtn.textContent = '🎯 晋级兑换';
+                        exchangeBtn.textContent = '晋级兑换';
                         this.update();
+                        if (restoreFocus && document.activeElement === document.body) {
+                            (exchangeBtn.disabled ? document.getElementById('np-btn-refresh') : exchangeBtn)?.focus();
+                        }
                     }
                 });
             }
@@ -2996,46 +3343,45 @@
             if (manualBtn) {
                 manualBtn.addEventListener('click', async () => {
                     const gb = parseFloat(document.getElementById('np-manual-gb')?.value);
-                    const type = document.getElementById('np-manual-type')?.value || 'upload';
-                    const typeName = type === 'download' ? '下载量' : '上传量';
-                    if (!gb || gb <= 0) {
+                    const mode = document.getElementById('np-manual-type')?.value || 'upload';
+                    const type = mode.startsWith('download') ? 'download' : 'upload';
+                    const effect = mode === 'download-decrease' ? 'decrease' : 'increase';
+                    const typeName = type === 'download' ? (effect === 'decrease' ? '减少下载量' : '增加下载量') : '增加上传量';
+                    if (!Number.isFinite(gb) || gb <= 0) {
                         showNotification('请输入有效的 GB 数', 'warning', 3000);
                         return;
                     }
+                    const restoreFocus = document.activeElement === manualBtn;
                     manualBtn.disabled = true;
+                    this.pendingAction = true;
                     try {
-                        manualBtn.textContent = '⏳ 计算费用';
-                        const estimate = await BonusExchange.estimateManual(gb, type);
+                        manualBtn.textContent = '计算费用';
+                        const estimate = await BonusExchange.estimateManual(gb, type, { effect });
                         if (!estimate.success) {
                             showNotification(`无法估算费用: ${estimate.reason}`, 'error', 5000);
                             return;
                         }
                         const detail = type === 'download' ? estimate.download : estimate.upload;
-                        const shortage = estimate.pageBonus > 0
-                            ? Math.max(0, detail.cost - estimate.pageBonus)
-                            : 0;
-                        if (!confirm([
-                            `确认执行 ${detail.runs} 次 100 GB ${typeName}兑换？`,
-                            `后台将连续执行 ${detail.runs} 批，每批固定 100 GB，无需逐批点击。`,
-                            `目标总量：${gb} GB`,
-                            `实际兑换：${detail.actualGB} GB`,
-                            `预计消耗：${formatInteger(detail.cost)} G`,
-                            `预计站点冷却等待：约 ${Math.ceil((Math.max(0, detail.runs - 1) * (CONFIG.EXCHANGE_COOLDOWN + 250) + BonusExchange.getCooldownRemaining()) / 1000)} 秒（不含网络提交与核验）`,
-                            ...(estimate.pageBonus > 0 ? [`当前魔力值：${formatInteger(estimate.pageBonus)} G`] : []),
-                            ...(shortage > 0 ? [`完成全部任务还差：${formatInteger(shortage)} G，余额不足时将停止`] : []),
-                        ].join('\n'))) return;
-                        manualBtn.textContent = `⏳ 0/${detail.runs}`;
+                        const stats = Storage.getUserStats();
+                        const actualBytes = detail.deltaGB * 1024 ** 3;
+                        const downloaded = Number(stats?.downloaded) + (type === 'download' ? actualBytes : 0);
+                        const uploaded = Number(stats?.uploaded) + (type === 'upload' ? actualBytes : 0);
+                        const projectedRatio = downloaded > 0 ? uploaded / downloaded : (uploaded > 0 ? Infinity : null);
+                        if (!await this._confirmExchange({
+                            title: `确认${typeName}兑换`, estimate, currentBonus: estimate.pageBonus,
+                            minBonusKeep: Storage.getSettings().autoExchangeMinBonusKeep,
+                            projectedRatio, targetGB: gb,
+                        })) return;
+                        manualBtn.textContent = '执行中';
                         showNotification(`已开始后台兑换：共 ${detail.runs} 批，页面无需逐批点击`, 'info', 4000);
                         const result = await BonusExchange.executeManual(gb, type, {
                             parsed: estimate.parsed,
-                            onProgress: ({ phase, completedRuns, totalRuns }) => {
-                                manualBtn.textContent = phase === 'cooldown'
-                                    ? `⏳ 等待 ${completedRuns}/${totalRuns}`
-                                    : `⏳ ${completedRuns}/${totalRuns}`;
-                            },
+                            detail,
+                            effect,
+                            onProgress: () => this.updateTaskState(),
                         });
                         if (result.success) {
-                            showNotification(`✅ 成功兑换 ${result.gb} GB ${typeName}（${result.runs} 次，消耗 ${result.cost} 魔力值）`, 'success', 6000);
+                            showNotification(`成功兑换 ${result.gb} GB ${typeName}（${result.runs} 次，消耗 ${formatInteger(result.cost)} 魔力值）`, 'success', 6000);
                         } else {
                             const partial = result.partial ? `，已完成 ${result.gb || 0} GB` : '';
                             showNotification(`兑换未完成${partial}: ${result.reason}`, 'error', 6000);
@@ -3044,12 +3390,19 @@
                         Log.error('手动兑换异常:', e);
                         showNotification(`兑换异常: ${e.message || e}`, 'error', 6000);
                     } finally {
+                        this.pendingAction = false;
                         manualBtn.disabled = false;
-                        manualBtn.textContent = '⚡ 立即兑换';
+                        manualBtn.textContent = '核对兑换';
                         this.update();
+                        if (restoreFocus && document.activeElement === document.body) manualBtn.focus();
                     }
                 });
             }
+
+            document.getElementById('np-btn-stop')?.addEventListener('click', () => {
+                BonusExchange.requestStop();
+                this.updateTaskState();
+            });
 
             // FAQ 按钮
             const faqBtn = document.getElementById('np-btn-faq');
@@ -3073,6 +3426,116 @@
                     this._showSettings();
                 });
             }
+            document.getElementById('np-btn-calculator')?.addEventListener('click', () => this._showCalculator());
+        },
+
+        updateTaskState() {
+            const element = document.getElementById('np-task-status');
+            const stop = document.getElementById('np-btn-stop');
+            const auto = document.getElementById('np-auto-state');
+            const task = BonusExchange.taskState || {};
+            const settings = Storage.getSettings();
+            const modes = { promotion: '晋级驱动', fixed: '定时定额', amount: '按量完成' };
+            if (auto) {
+                auto.textContent = settings.autoExchange
+                    ? `自动兑换已开启 · ${modes[settings.autoExchangeMode] || '晋级驱动'}`
+                        + (settings.autoExchangeMode === 'amount' ? ` · 已完成 ${settings.autoExchangeAmountCompletedGB || 0} GB，剩余 ${settings.autoExchangeAmountRemainingGB || 0} GB` : '')
+                    : '自动兑换已关闭';
+            }
+            const labels = { idle: '自动任务等待中', preparing: '正在核对数据', confirming: '等待确认', cooldown: '等待站点冷却', submitting: '正在提交兑换', verifying: '正在核验结果', success: '兑换完成', partial: '部分完成', stopped: '已停止', error: '兑换未完成' };
+            if (element) {
+                element.hidden = !task.running && (!task.phase || (task.phase === 'idle' && !task.reason));
+                const remaining = Math.max(0, Math.ceil(((task.waitUntil || 0) - Date.now()) / 1000));
+                const content = `<strong>${escapeHTML(task.stopRequested && task.running ? '正在停止后续兑换' : labels[task.phase] || '任务处理中')}</strong>`
+                    + (task.phase === 'cooldown' ? `<p>还需等待 ${remaining} 秒</p>` : '')
+                    + (task.totalRuns ? `<p>已确认 ${task.completedRuns || 0} / ${task.totalRuns} 次 · ${task.completedGB || 0} GB</p><progress aria-label="兑换进度" value="${task.completedRuns || 0}" max="${task.totalRuns}"></progress>` : '')
+                    + (task.cost ? `<p>已消耗 ${formatInteger(task.cost)} G</p>` : '')
+                    + (task.reason || task.message ? `<p>${escapeHTML(task.reason || task.message)}</p>` : '');
+                if (element.innerHTML !== content) element.innerHTML = content;
+            }
+            if (stop) {
+                stop.hidden = !task.running && !settings.autoExchange;
+                stop.disabled = !!task.stopRequested && !!task.running;
+                stop.textContent = task.stopRequested && task.running ? '已请求停止' : '停止后续兑换';
+            }
+            for (const id of ['np-btn-exchange', 'np-btn-manual-exchange']) {
+                const button = document.getElementById(id);
+                if (button) {
+                    const unavailable = id === 'np-btn-exchange' && (!this.currentEvaluation?.needsExchange || !!this.promotionEstimateUnavailable);
+                    button.disabled = !!task.running || !!this.confirmationOverlay || !!this.pendingAction || unavailable;
+                    if (id === 'np-btn-exchange') button.title = unavailable ? (this.promotionEstimateUnavailable || '当前没有可执行的晋级兑换，请核对条件清单') : '核对实际数量和费用后执行';
+                }
+            }
+        },
+
+        _confirmExchange({ title, estimate, evaluation, currentBonus, minBonusKeep = 0, projectedRatio, targetGB }) {
+            if (document.querySelector('.np-overlay')) return Promise.resolve(false);
+            const previousFocus = document.activeElement;
+            const overlay = document.createElement('div');
+            overlay.className = 'np-overlay';
+            this.confirmationOverlay = overlay;
+            const dialog = document.createElement('div');
+            dialog.className = 'np-dialog';
+            dialog.setAttribute('role', 'dialog');
+            dialog.setAttribute('aria-modal', 'true');
+            dialog.setAttribute('aria-labelledby', 'np-confirm-title');
+            const knownBalance = Number.isFinite(currentBonus);
+            const reserve = Math.max(0, Number(minBonusKeep) || 0);
+            const cost = Number(estimate.totalCost) || 0;
+            const available = knownBalance ? Math.max(0, currentBonus - reserve) : null;
+            const shortage = knownBalance ? Math.max(0, cost - available) : null;
+            const reg = evaluation?.details?.nextPromotion?.regWeeks;
+            const ratioText = projectedRatio === Infinity ? '∞' : (Number.isFinite(projectedRatio) ? projectedRatio.toFixed(3) : '未知');
+            const details = formatExchangeEstimateParts(estimate).map(part => `<p>${escapeHTML(part)}</p>`).join('');
+            const combinations = [estimate.upload, estimate.download].filter(detail => detail?.runs).map(detail =>
+                `<p>${escapeHTML(detail.steps.map(step => `${step.tier.gb} GB × ${step.count}（${step.tier.cost} G/次）`).join(' + '))}</p>`
+            ).join('');
+            const timeWarning = reg && !reg.met
+                ? `<p>${reg.known ? `注册时长还需 ${escapeHTML(reg.remainingText)}，预计 ${escapeHTML(reg.expectedDate)} 达标。` : '注册时间未知。'}本次仅提前准备流量，兑换后不会立即晋级。</p>` : '';
+            const waitSeconds = Math.ceil((Math.max(0, estimate.totalRuns - 1) * (CONFIG.EXCHANGE_COOLDOWN + 250) + BonusExchange.getCooldownRemaining()) / 1000);
+            dialog.innerHTML = `<h3 id="np-confirm-title">${escapeHTML(title || '确认兑换')}</h3>`
+                + (targetGB ? `<p>目标 ${escapeHTML(targetGB)} GB · 实际兑换 ${estimate.totalActualGB} GB</p>` : '')
+                + details
+                + combinations
+                + (estimate.optimizationScope === 'increase-only' ? '<p>增加流量方案最低成本，不包含下载减免方案。</p>' : '')
+                + (estimate.savings > 0 ? `<p>比固定 100 GB 档少花 ${formatInteger(estimate.savings)} G</p>` : '')
+                + `<p>预计总消耗 <strong>${formatInteger(cost)} G</strong></p>`
+                + `<p>当前余额 ${knownBalance ? formatInteger(currentBonus) + ' G' : '未知'} · 保留 ${formatInteger(reserve)} G</p>`
+                + `<p>预计剩余 ${knownBalance && currentBonus >= cost ? formatInteger(currentBonus - cost) + ' G' : '不足以完成全部任务'}</p>`
+                + `<p>预计兑换后分享率（全部完成） <strong>${ratioText}</strong></p>`
+                + `<p>冷却等待约 ${waitSeconds} 秒，不含网络提交与核验。</p>`
+                + timeWarning
+                + (shortage > 0 ? `<p>可用余额还差 ${formatInteger(shortage)} G。继续后仅完成预算内的部分，后续兑换会停止。</p>` : '')
+                + `<div class="np-dialog-actions"><button class="np-btn" id="np-confirm-cancel">取消</button><button class="np-btn primary" id="np-confirm-submit" ${!knownBalance || available < (estimate.upload?.unitCost || estimate.download?.unitCost || cost) ? 'disabled' : ''}>${shortage > 0 ? '执行可负担部分' : '确认兑换'}</button></div>`;
+            overlay.appendChild(dialog);
+            document.body.appendChild(overlay);
+            this.updateTaskState();
+            return new Promise(resolve => {
+                const close = confirmed => {
+                    document.removeEventListener('keydown', onKey);
+                    overlay.remove();
+                    this.confirmationOverlay = null;
+                    this.updateTaskState();
+                    if (previousFocus?.isConnected) previousFocus.focus();
+                    resolve(confirmed);
+                };
+                const onKey = event => {
+                    if (event.key === 'Escape') {
+                        event.preventDefault();
+                        close(false);
+                    } else if (event.key === 'Tab') {
+                        const buttons = Array.from(dialog.querySelectorAll('button:not(:disabled)'));
+                        const first = buttons[0], last = buttons[buttons.length - 1];
+                        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+                        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+                    }
+                };
+                dialog.querySelector('#np-confirm-cancel').addEventListener('click', () => close(false));
+                dialog.querySelector('#np-confirm-submit').addEventListener('click', () => close(true));
+                overlay.addEventListener('click', event => { if (event.target === overlay) close(false); });
+                document.addEventListener('keydown', onKey);
+                dialog.querySelector('#np-confirm-cancel').focus();
+            });
         },
 
         /** 设置面板位置 */
@@ -3085,6 +3548,7 @@
             };
             const className = positions[pos] || 'np-top-right';
             this.panel.className = className;
+            for (const property of ['left', 'top', 'right', 'bottom']) this.panel.style.removeProperty(property);
         },
 
         /** 实现拖动 */
@@ -3116,8 +3580,8 @@
                 if (!isDragging) return;
                 const dx = e.clientX - startX;
                 const dy = e.clientY - startY;
-                this.panel.style.left = (origX + dx) + 'px';
-                this.panel.style.top = (origY + dy) + 'px';
+                this.panel.style.left = Math.max(0, Math.min(window.innerWidth - this.panel.offsetWidth, origX + dx)) + 'px';
+                this.panel.style.top = Math.max(0, Math.min(window.innerHeight - header.offsetHeight, origY + dy)) + 'px';
             };
 
             const onUp = () => {
@@ -3135,14 +3599,17 @@
             const rules = Storage.getRules();
             // 每次刷新都重新评估，确保注册时长倒计时不会停留在旧缓存。
             const evaluation = RuleEngine.evaluate();
+            this.currentEvaluation = evaluation;
 
             // 状态内容
             const statusContent = document.getElementById('np-status-content');
             if (statusContent) {
                 if (stats) {
-                    const ratioDisplay = stats.ratio === Infinity ? '∞' : stats.ratio.toFixed(3);
-                    const ratioClass = stats.ratio >= 1 ? 'good' : (stats.ratio >= 0.6 ? 'warning' : 'danger');
-                    const bonusClass = stats.bonus > 10000 ? 'good' : (stats.bonus > 1000 ? 'warning' : 'danger');
+                    const ratioDisplay = stats.ratio === Infinity ? '∞' : (Number.isFinite(stats.ratio) ? stats.ratio.toFixed(3) : '未知');
+                    const demotion = evaluation.details?.demotion;
+                    const ratioClass = demotion ? (demotion.status === 'danger' ? 'danger' : demotion.status === 'warning' ? 'warning' : demotion.status === 'unknown' ? '' : 'good') : '';
+                    const ratioStatus = demotion ? (demotion.status === 'exempt' ? '当前等级保级' : demotion.status === 'unknown' ? demotion.reason :
+                        `${demotion.status === 'danger' ? '有降级风险' : demotion.status === 'warning' ? '接近降级线' : '高于降级线'}（${demotion.threshold}）`) : '降级线未评估';
 
                     statusContent.innerHTML = `
                         <div class="np-stat-row">
@@ -3159,11 +3626,11 @@
                         </div>
                         <div class="np-stat-row">
                             <span class="np-stat-label">分享率</span>
-                            <span class="np-stat-value ${ratioClass}">${ratioDisplay}</span>
+                            <span class="np-stat-value ${ratioClass}">${ratioDisplay} <small>${ratioStatus}</small></span>
                         </div>
                         <div class="np-stat-row">
                             <span class="np-stat-label">魔力值</span>
-                            <span class="np-stat-value ${bonusClass}">${stats.bonus?.toFixed(1) || '0'}</span>
+                            <span class="np-stat-value">${Number.isFinite(stats.bonus) ? stats.bonus.toLocaleString('zh-CN', { maximumFractionDigits: 1 }) : '未知'}</span>
                         </div>
                         <div class="np-stat-row">
                             <span class="np-stat-label">注册</span>
@@ -3178,52 +3645,33 @@
             // 规则/晋级内容
             const rulesContent = document.getElementById('np-rules-content');
             if (rulesContent) {
-                const regProgress = evaluation?.details?.nextPromotion?.regWeeks;
-                let registrationCountdownHtml = '';
-                if (evaluation?.nextClass && regProgress) {
-                    let detail;
-                    if (!regProgress.known) {
-                        detail = '注册时间未知，无法计算剩余时长';
-                    } else if (regProgress.met) {
-                        detail = `注册时长已达标 · 条件达标日 ${escapeHTML(regProgress.expectedDate)}`;
-                    } else {
-                        detail = `还需 ${escapeHTML(regProgress.remainingText)} · 预计 ${escapeHTML(regProgress.expectedDate)} 达标`;
-                    }
-                    registrationCountdownHtml = `
-                        <div class="np-rule-item">
-                            <span class="np-rule-class">注册时长 · ${escapeHTML(evaluation.nextClass.className)}</span>
-                            <div class="np-rule-detail">${detail}</div>
-                        </div>
-                    `;
-                }
-
-                if (evaluation && evaluation.messages && evaluation.messages.length > 0) {
-                    rulesContent.innerHTML = registrationCountdownHtml + evaluation.messages.map(msg =>
-                        `<div style="padding:2px 0;font-size:12px;">${msg}</div>`
-                    ).join('');
-                } else if (rules.length > 0) {
-                    const nextClass = rules.find(r => r.order > (stats?.classOrder || 0));
-                    if (nextClass) {
-                        const prom = nextClass.promotion;
-                        const regText = prom.regWeeks ? `注册 ${prom.regWeeks} 周 | ` : '';
-                        const dlText = prom.downloadBytes ? `下载 ${(prom.downloadBytes/(1024*1024*1024)).toFixed(0)}GB | ` : '';
-                        const ratioText = prom.ratioReq ? `分享率 ≥ ${prom.ratioReq} | ` : '';
-                        const bonusText = prom.bonusReq ? `积分 ≥ ${prom.bonusReq}` : '';
-                        rulesContent.innerHTML = registrationCountdownHtml + `
-                            <div class="np-rule-item">
-                                <span class="np-rule-class">下一个: ${escapeHTML(nextClass.className)}</span>
-                                <div class="np-rule-detail">${regText}${dlText}${ratioText}${bonusText}</div>
-                            </div>
-                        `;
-                    } else {
-                        rulesContent.innerHTML = '<div style="color:#888;font-size:12px;text-align:center;">已解析规则，但未找到下一等级</div>';
-                    }
+                const promotion = evaluation?.details?.nextPromotion;
+                if (evaluation.nextClass && promotion) {
+                    const names = { regWeeks: '注册时长', downloadReq: '下载量', uploadReq: '上传量', ratioReq: '分享率', bonusReq: '做种积分' };
+                    const conditions = Object.entries(promotion).map(([key, condition]) => {
+                        let detail;
+                        if (key === 'regWeeks') {
+                            detail = condition.known
+                                ? `${condition.current} / ${condition.required} 周 · ${condition.met ? '已达标' : `还需 ${condition.remainingText}，预计 ${condition.expectedDate} 达标`}`
+                                : '注册时间未知，请刷新账号数据';
+                        } else if (key === 'downloadReq' || key === 'uploadReq') {
+                            detail = `${condition.current.toFixed(1)} / ${condition.required} GB` + (!condition.met ? ' · 可通过兑换补齐' : '');
+                        } else if (key === 'bonusReq') {
+                            detail = `${formatInteger(condition.current)} / ${formatInteger(condition.required)}` + (!condition.met ? ' · 需继续做种，流量兑换不能补齐' : '');
+                        } else {
+                            detail = `${stats?.ratio === Infinity ? '∞' : Number(condition.current).toFixed(3)} / ${condition.required}` + (!condition.met ? ' · 可补上传量' : '');
+                        }
+                        return `<div class="np-condition"><span>${names[key] || escapeHTML(key)}</span><span class="${condition.met ? 'good' : 'warning'}">${condition.met ? '已达标' : '未达标'}</span><div class="np-condition-detail">${escapeHTML(detail)}</div></div>`;
+                    }).join('');
+                    rulesContent.innerHTML = `<strong>${escapeHTML(formatClassDisplayName(evaluation.nextClass.className, evaluation.nextClass.order))}</strong>` + conditions
+                        + (evaluation.promotionStatus === 'met' ? '<p>条件已达标，等待站点更新等级。</p>' : '');
                 } else {
-                    rulesContent.innerHTML = '<div style="color:#888;font-size:12px;text-align:center;">尚未解析规则<br><small>请访问 FAQ 页面</small></div>';
+                    rulesContent.textContent = evaluation.message || evaluation.messages?.[0] || (rules.length ? '没有下一等级可评估' : '尚未读取等级规则，请打开 FAQ。');
                 }
             }
 
             this._updatePromotionEstimate(evaluation);
+            this.updateTaskState();
         },
 
         _updatePromotionEstimate(evaluation) {
@@ -3231,34 +3679,48 @@
             const plan = evaluation?.exchangePlan;
             if (!element || !plan || (!plan.uploadGB && !plan.downloadGB)) {
                 if (element) element.style.display = 'none';
+                this.promotionEstimateUnavailable = '';
                 return;
             }
 
             const knownBonus = Math.round(Number(Storage.getUserStats()?.bonus) || 0);
-            const planKey = `${plan.uploadGB || 0}:${plan.downloadGB || 0}:${knownBonus}`;
-            if (element.dataset.planKey === planKey && element.dataset.loaded === 'true') return;
+            const planKey = `${JSON.stringify(plan)}:${knownBonus}:${Storage.getSettings().autoExchangeMinBonusKeep || 0}`;
+            if (element.dataset.planKey === planKey && element.dataset.loaded === 'true' && Date.now() - Number(element.dataset.loadedAt) < 30000) return;
             element.dataset.planKey = planKey;
             element.dataset.loaded = 'false';
             element.style.display = 'block';
-            element.textContent = '预计魔力值消耗：正在读取站点 100 GB 档位…';
+            element.textContent = '预计魔力值消耗：正在读取本站价格与最优组合…';
 
             BonusExchange.estimatePromotionPlan(evaluation).then(estimate => {
                 if (element.dataset.planKey !== planKey) return;
                 element.dataset.loaded = 'true';
+                element.dataset.loadedAt = String(Date.now());
                 if (!estimate.success) {
                     element.textContent = `预计魔力值消耗：暂时无法计算（${estimate.reason}）`;
+                    this.promotionEstimateUnavailable = estimate.reason;
+                    this.updateTaskState();
                     return;
                 }
+                this.promotionEstimateUnavailable = '';
+                this.updateTaskState();
                 const detail = formatExchangeEstimateParts(estimate).join('；');
-                const shortage = estimate.pageBonus > 0
-                    ? Math.max(0, estimate.totalCost - estimate.pageBonus)
-                    : 0;
+                const keep = Storage.getSettings().autoExchangeMinBonusKeep || 0;
+                const shortage = Number.isFinite(estimate.pageBonus)
+                    ? Math.max(0, estimate.totalCost - Math.max(0, estimate.pageBonus - keep)) : null;
+                const stats = Storage.getUserStats();
+                const downloaded = (stats?.downloaded || 0) / (1024 ** 3) + estimate.download.deltaGB;
+                const projectedRatio = downloaded > 0 ? ((stats?.uploaded || 0) / (1024 ** 3) + estimate.upload.deltaGB) / downloaded : Infinity;
                 element.textContent = `预计消耗 ${formatInteger(estimate.totalCost)} G · ${detail}`
-                    + (shortage > 0 ? ` · 当前还差 ${formatInteger(shortage)} G` : '');
+                    + ` · 预计分享率 ${projectedRatio === Infinity ? '∞' : projectedRatio.toFixed(3)}`
+                    + ' · 增加流量最低成本，不含下载减免'
+                    + (shortage > 0 ? ` · 保留余额后还差 ${formatInteger(shortage)} G` : '')
+                    + (shortage === null ? ' · 余额未知，请刷新' : '');
             }).catch(error => {
                 if (element.dataset.planKey !== planKey) return;
                 element.dataset.loaded = 'true';
                 element.textContent = `预计魔力值消耗：计算失败（${error?.message || error}）`;
+                this.promotionEstimateUnavailable = '计算失败，请刷新重试';
+                this.updateTaskState();
             });
         },
 
@@ -3270,10 +3732,107 @@
             return stats.lastEvaluation || null;
         },
 
+        async _showCalculator() {
+            if (document.querySelector('.np-overlay')) return;
+            const previousFocus = document.activeElement;
+            const overlay = document.createElement('div');
+            overlay.className = 'np-overlay';
+            const dialog = document.createElement('div');
+            dialog.className = 'np-dialog';
+            dialog.setAttribute('role', 'dialog');
+            dialog.setAttribute('aria-modal', 'true');
+            dialog.setAttribute('aria-labelledby', 'np-calc-title');
+            dialog.id = 'np-calculator';
+            dialog.innerHTML = `<h3 id="np-calc-title">魔力值计算</h3>
+                <label for="np-calc-gb">目标量（GB）</label>
+                <input id="np-calc-gb" type="number" inputmode="decimal" min="0.001" step="any" value="${escapeHTML(document.getElementById('np-manual-gb')?.value || '100')}" style="width:100%;box-sizing:border-box;padding:8px;background:#222;color:#e0e0e0;border:1px solid #555;border-radius:4px;">
+                <label for="np-calc-type" style="display:block;margin-top:12px;">兑换目标</label>
+                <select id="np-calc-type" style="width:100%;padding:8px;background:#222;color:#e0e0e0;border:1px solid #555;border-radius:4px;">
+                    <option value="upload">增加上传量</option>
+                    <option value="download-increase">增加下载量</option>
+                    <option value="download-decrease">减少下载量</option>
+                </select>
+                <div id="np-calc-result" role="status" aria-live="polite" style="margin-top:12px;">正在读取本站价格…</div>
+                <div id="np-calc-tiers" style="margin-top:12px;"></div>
+                <div class="np-dialog-actions" style="flex-wrap:wrap;">
+                    <button class="np-btn" id="np-calc-close">关闭</button>
+                    <button class="np-btn" id="np-calc-use" disabled>使用数量</button>
+                    <button class="np-btn primary" id="np-calc-run" disabled>计算方案</button>
+                </div>`;
+            overlay.appendChild(dialog);
+            document.body.appendChild(overlay);
+            dialog.querySelector('#np-calc-type').value = document.getElementById('np-manual-type')?.value || 'upload';
+            const close = () => {
+                document.removeEventListener('keydown', onKey);
+                overlay.remove();
+                if (previousFocus?.isConnected) previousFocus.focus();
+            };
+            const onKey = event => {
+                if (event.key === 'Escape') { event.preventDefault(); close(); }
+                if (event.key === 'Tab') {
+                    const controls = Array.from(dialog.querySelectorAll('input,select,button')).filter(el => !el.disabled && el.getClientRects().length);
+                    if (event.shiftKey && document.activeElement === controls[0]) { event.preventDefault(); controls.at(-1).focus(); }
+                    else if (!event.shiftKey && document.activeElement === controls.at(-1)) { event.preventDefault(); controls[0].focus(); }
+                }
+            };
+            document.addEventListener('keydown', onKey);
+            dialog.querySelector('#np-calc-close').addEventListener('click', close);
+            overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+            dialog.querySelector('#np-calc-gb').focus();
+            const result = dialog.querySelector('#np-calc-result');
+            const use = dialog.querySelector('#np-calc-use');
+            let calculation = null;
+            const invalidate = () => { calculation = null; use.disabled = true; result.textContent = '目标已变化，请重新计算。'; };
+            dialog.querySelector('#np-calc-gb').addEventListener('input', invalidate);
+            dialog.querySelector('#np-calc-type').addEventListener('change', invalidate);
+            use.addEventListener('click', () => {
+                if (!calculation) return;
+                document.getElementById('np-manual-gb').value = calculation.target;
+                document.getElementById('np-manual-type').value = calculation.mode;
+                close();
+                document.getElementById('np-btn-manual-exchange')?.focus();
+            });
+            const parsed = await BonusExchange._getTiers();
+            if (!overlay.isConnected) return;
+            if (!parsed?.tiers?.length) { result.textContent = '无法读取本站价格，请刷新站点页面后重试。'; return; }
+            const number = value => Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 3 });
+            dialog.querySelector('#np-calc-tiers').innerHTML = '<table class="np-price-table"><caption>本站兑换价格</caption><thead><tr><th scope="col">兑换档位</th><th scope="col">价格（G）</th><th scope="col">G / GB</th></tr></thead><tbody>'
+                + parsed.tiers.map(tier => `<tr><td style="padding:5px 0;">${tier.effect === 'decrease' ? '减少' : tier.effect === 'increase' ? '增加' : '方向未知：'}${tier.type === 'upload' ? '上传' : '下载'} ${number(tier.gb)} GB</td><td style="text-align:right;">${tier.priceKnown ? number(tier.cost) : '价格未知'}</td><td style="text-align:right;">${tier.priceKnown ? number(tier.cost / tier.gb) : '—'}</td></tr>`).join('') + '</tbody></table>';
+            result.textContent = `当前余额 ${Number.isFinite(parsed.pageBonus) ? number(parsed.pageBonus) + ' G' : '未知'} · 保留 ${number(Storage.getSettings().autoExchangeMinBonusKeep || 0)} G`;
+            const run = dialog.querySelector('#np-calc-run');
+            run.disabled = false;
+            run.addEventListener('click', () => {
+                const target = Number(dialog.querySelector('#np-calc-gb').value);
+                const mode = dialog.querySelector('#np-calc-type').value;
+                const type = mode.startsWith('download') ? 'download' : 'upload';
+                const effect = mode === 'download-decrease' ? 'decrease' : 'increase';
+                const stats = Storage.getUserStats();
+                const cap = effect === 'decrease' ? (stats ? stats.downloaded / (1024 ** 3) : 0) : Infinity;
+                const detail = BonusExchange._estimateRepeatedCost(parsed, type, target, { effect, maxActualGB: cap });
+                calculation = null;
+                use.disabled = true;
+                if (!(target > 0) || !Number.isFinite(target)) { result.textContent = '请输入大于 0 的目标量。'; return; }
+                if (!detail.success) { result.textContent = detail.reason; return; }
+                const reserve = Math.max(0, Number(Storage.getSettings().autoExchangeMinBonusKeep) || 0);
+                const available = Number.isFinite(parsed.pageBonus) ? Math.max(0, parsed.pageBonus - reserve) : null;
+                const ratio = stats ? (stats.uploaded + (type === 'upload' ? detail.deltaGB * (1024 ** 3) : 0)) / (stats.downloaded + (type === 'download' ? detail.deltaGB * (1024 ** 3) : 0)) : null;
+                result.innerHTML = `<p><strong>最低总成本 ${number(detail.cost)} G</strong> · 实际 ${number(detail.actualGB)} GB · ${detail.runs} 次</p>`
+                    + `<p>${escapeHTML(detail.steps.map(step => `${step.tier.gb} GB × ${step.count}（${step.tier.cost} G/次）`).join(' + '))}</p>`
+                    + (detail.savings > 0 ? `<p>比固定 100 GB 档少花 ${number(detail.savings)} G</p>` : '')
+                    + `<p>${available === null ? '余额未知，执行前需重新核对。' : available >= detail.cost ? `保留余额后可支付，预计剩余 ${number(parsed.pageBonus - detail.cost)} G` : `保留余额后还差 ${number(detail.cost - available)} G`}</p>`
+                    + `<p>预计分享率 ${ratio === Infinity ? '∞' : Number.isFinite(ratio) ? ratio.toFixed(3) : '未知'}</p>`;
+                calculation = { target, mode };
+                use.disabled = false;
+            });
+        },
+
         /** 显示设置对话框 */
         _showSettings() {
+            if (document.querySelector('.np-overlay')) return;
             const settings = Storage.getSettings();
+            const previousFocus = document.activeElement;
             const overlay = document.createElement('div');
+            overlay.className = 'np-overlay';
             overlay.style.cssText = `
                 position: fixed; top: 0; left: 0; right: 0; bottom: 0;
                 background: rgba(0,0,0,0.6); z-index: 100001;
@@ -3281,28 +3840,17 @@
             `;
 
             const dialog = document.createElement('div');
-            dialog.style.cssText = `
-                background: rgba(30, 30, 40, 0.98); border: 1px solid rgba(100, 120, 200, 0.3);
-                border-radius: 10px; padding: 20px; width:min(460px, calc(100vw - 32px));
-                max-height:calc(100vh - 40px); overflow-y:auto; box-sizing:border-box;
-                color: #e0e0e0; font-family: -apple-system, sans-serif; font-size: 13px;
-                box-shadow: 0 8px 30px rgba(0,0,0,0.5);
-            `;
+            dialog.className = 'np-dialog';
+            dialog.setAttribute('role', 'dialog');
+            dialog.setAttribute('aria-modal', 'true');
+            dialog.setAttribute('aria-labelledby', 'np-settings-title');
             dialog.innerHTML = `
-                <h3 style="margin:0 0 16px;color:#8ab4f8;">⚙️ 设置</h3>
+                <h3 id="np-settings-title" style="margin:0 0 16px;color:#8ab4f8;">本站设置</h3>
                 <div style="margin-bottom:12px;">
                     <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
                         <input type="checkbox" id="np-set-auto" ${settings.autoExchange ? 'checked' : ''}>
                         自动兑换魔力值
                     </label>
-                </div>
-                <div style="margin-bottom:12px;">
-                    <label style="display:block;margin-bottom:4px;">兑换策略</label>
-                    <select id="np-set-strategy" style="width:100%;padding:6px;background:#222;color:#e0e0e0;border:1px solid #444;border-radius:4px;">
-                        <option value="conservative" ${settings.strategy === 'conservative' ? 'selected' : ''}>保守（低频率兑换）</option>
-                        <option value="balanced" ${settings.strategy === 'balanced' ? 'selected' : ''}>平衡（默认）</option>
-                        <option value="aggressive" ${settings.strategy === 'aggressive' ? 'selected' : ''}>激进（主动兑换）</option>
-                    </select>
                 </div>
                 <div id="np-auto-config" style="margin-bottom:12px;border:1px solid #3a4a6a;border-radius:6px;padding:10px;display:${settings.autoExchange ? 'block' : 'none'};">
                     <div style="margin-bottom:8px;">
@@ -3321,7 +3869,7 @@
                             </div>
                             <div style="flex:1;">
                                 <label style="display:block;margin-bottom:4px;">定额（GB/次）</label>
-                                <input type="number" id="np-set-fixedgb" min="1" step="1" value="${settings.autoExchangeFixedGB || 10}" style="width:100%;padding:6px;background:#222;color:#e0e0e0;border:1px solid #444;border-radius:4px;box-sizing:border-box;">
+                                <input type="number" id="np-set-fixedgb" min="0.001" step="any" value="${settings.autoExchangeFixedGB || 100}" style="width:100%;padding:6px;background:#222;color:#e0e0e0;border:1px solid #444;border-radius:4px;box-sizing:border-box;">
                             </div>
                             <div style="flex:1;">
                                 <label style="display:block;margin-bottom:4px;">定额类型</label>
@@ -3333,7 +3881,7 @@
                         </div>
                         <div style="margin-bottom:8px;">
                             <label style="display:block;margin-bottom:4px;">本次上限（GB）</label>
-                            <input type="number" id="np-set-maxgb" min="1" step="1" value="${settings.autoExchangeMaxGBPerRun || 100}" style="width:100%;padding:6px;background:#222;color:#e0e0e0;border:1px solid #444;border-radius:4px;box-sizing:border-box;">
+                            <input type="number" id="np-set-maxgb" min="0.001" step="any" value="${settings.autoExchangeMaxGBPerRun || 100}" style="width:100%;padding:6px;background:#222;color:#e0e0e0;border:1px solid #444;border-radius:4px;box-sizing:border-box;">
                         </div>
                     </div>
                     <div id="np-auto-amount-config" style="display:${settings.autoExchangeMode === 'amount' ? 'block' : 'none'};">
@@ -3362,11 +3910,11 @@
                             </div>
                         </div>
                     </div>
-                    <div>
+                </div>
+                    <div style="margin-bottom:12px;">
                         <label style="display:block;margin-bottom:4px;">保留魔力值</label>
                         <input type="number" id="np-set-keepbonus" min="0" step="1" value="${settings.autoExchangeMinBonusKeep || 0}" style="width:100%;padding:6px;background:#222;color:#e0e0e0;border:1px solid #444;border-radius:4px;box-sizing:border-box;">
                     </div>
-                </div>
                 <div style="margin-bottom:12px;">
                     <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
                         <input type="checkbox" id="np-set-demotion" ${settings.demotionWarning !== false ? 'checked' : ''}>
@@ -3383,10 +3931,12 @@
                     </select>
                 </div>
                 <div style="margin-bottom:16px;">
-                    <button class="np-btn" id="np-btn-reparse">📖 重新解析 FAQ</button>
-                    <button class="np-btn" id="np-btn-reset" style="margin-left:4px;">🗑️ 重置数据</button>
+                    <button class="np-btn" id="np-btn-reparse">重新读取 FAQ</button>
+                    <button class="np-btn danger" id="np-btn-reset" style="margin-left:4px;">清除本站缓存</button>
                 </div>
+                <p id="np-settings-error" role="alert" style="color:#f28b82;" hidden></p>
                 <div style="display:flex;gap:8px;justify-content:flex-end;">
+                    <button class="np-btn danger" id="np-settings-stop">停止本站兑换</button>
                     <button class="np-btn" id="np-settings-cancel">取消</button>
                     <button class="np-btn primary" id="np-settings-save">保存</button>
                 </div>
@@ -3396,7 +3946,28 @@
             document.body.appendChild(overlay);
 
             // 绑定按钮事件
-            document.getElementById('np-settings-cancel')?.addEventListener('click', () => overlay.remove());
+            const close = () => {
+                document.removeEventListener('keydown', onKey);
+                overlay.remove();
+                if (previousFocus?.isConnected) previousFocus.focus();
+            };
+            const onKey = event => {
+                if (event.key === 'Escape') { event.preventDefault(); close(); }
+                if (event.key === 'Tab') {
+                    const controls = Array.from(dialog.querySelectorAll('button, input, select')).filter(el => !el.disabled && el.getClientRects().length);
+                    const first = controls[0], last = controls[controls.length - 1];
+                    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+                    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+                }
+            };
+            document.addEventListener('keydown', onKey);
+            document.getElementById('np-settings-cancel')?.addEventListener('click', close);
+            document.getElementById('np-settings-stop')?.addEventListener('click', () => {
+                BonusExchange.requestStop();
+                const error = dialog.querySelector('#np-settings-error');
+                error.hidden = false;
+                error.textContent = '已请求停止。当前已发出的请求仍会核验，核验结束后再保存设置。';
+            });
 
             // 自动兑换开关切换时显示/隐藏详细配置
             document.getElementById('np-set-auto')?.addEventListener('change', (e) => {
@@ -3420,6 +3991,11 @@
                 const isAmount = modeSelect?.value === 'amount';
                 if (legacyConfig) legacyConfig.style.display = isAmount ? 'none' : 'block';
                 if (amountConfig) amountConfig.style.display = isAmount ? 'block' : 'none';
+                const fixed = modeSelect?.value === 'fixed';
+                const fixedGB = dialog.querySelector('#np-set-fixedgb')?.parentElement;
+                const fixedType = dialog.querySelector('#np-set-fixedtype')?.parentElement;
+                if (fixedGB) fixedGB.style.display = fixed ? 'block' : 'none';
+                if (fixedType) fixedType.style.display = fixed ? 'block' : 'none';
                 if (isAmount) ensureAmountTiers();
             };
             modeSelect?.addEventListener('change', syncModeConfig);
@@ -3431,10 +4007,11 @@
             };
             cooldownMode?.addEventListener('change', syncCooldownInput);
 
-            document.getElementById('np-settings-save')?.addEventListener('click', () => {
+            document.getElementById('np-settings-save')?.addEventListener('click', async () => {
+                const save = () => {
                 const num = (id, fallback) => {
                     const v = parseFloat(document.getElementById(id)?.value);
-                    return isNaN(v) ? fallback : v;
+                    return Number.isFinite(v) ? v : fallback;
                 };
                 const autoExchange = document.getElementById('np-set-auto').checked;
                 const autoExchangeMode = modeSelect?.value || 'promotion';
@@ -3442,17 +4019,33 @@
                 const amountTierSelect = document.getElementById('np-set-amounttier');
                 const amountTierKey = amountTierSelect?.value || '';
                 const amountTierGB = Number(amountTierSelect?.selectedOptions?.[0]?.dataset.gb) || 0;
+                const error = dialog.querySelector('#np-settings-error');
+                if (autoExchange && !Storage.getAccount()) {
+                    error.hidden = false;
+                    error.textContent = '未识别登录账号，请关闭设置并刷新账号数据后再开启自动兑换。';
+                    return;
+                }
+                const maxGB = num('np-set-maxgb', 100);
+                const fixedGB = num('np-set-fixedgb', 100);
+                if (autoExchange && autoExchangeMode !== 'amount' && (maxGB <= 0 || (autoExchangeMode === 'fixed' && (fixedGB <= 0 || fixedGB > maxGB)))) {
+                    error.hidden = false;
+                    error.textContent = '定额和上限须大于 0 GB，且定额不能超过上限。实际档位组合也不能超过上限。';
+                    return;
+                }
                 if (autoExchange && autoExchangeMode === 'amount') {
                     if (amountGB < 100) {
-                        showNotification('目标兑换量至少为 100 GB', 'warning', 4000);
+                        error.hidden = false;
+                        error.textContent = '目标兑换量至少为 100 GB。';
                         return;
                     }
                     if (!amountTierKey || Math.abs(amountTierGB - 100) >= 0.001) {
-                        showNotification('请等待本站 100 GB 档位读取完成并选择上传量或下载量', 'warning', 4000);
+                        error.hidden = false;
+                        error.textContent = '请等待本站 100 GB 档位读取完成，并选择上传量或下载量。';
                         return;
                     }
                 }
-                const priorRemaining = Math.max(0, Number(settings.autoExchangeAmountRemainingGB) || 0);
+                const latestSettings = Storage.getSettings();
+                const priorRemaining = Math.max(0, Number(latestSettings.autoExchangeAmountRemainingGB) || 0);
                 const resetAmountTask = autoExchangeMode === 'amount' && (
                     settings.autoExchangeMode !== 'amount'
                     || Number(settings.autoExchangeAmountGB) !== amountGB
@@ -3460,10 +4053,13 @@
                     || (!settings.autoExchange && priorRemaining <= 0)
                 );
                 const newSettings = {
+                    ...latestSettings,
                     autoExchange,
+                    autoExchangeAccountId: autoExchange ? Storage.getAccount() : latestSettings.autoExchangeAccountId,
+                    autoExchangeTaskVersion: (Number(latestSettings.autoExchangeTaskVersion) || 0) + 1,
                     autoExchangeMode,
                     autoExchangeIntervalMin: Math.max(10, num('np-set-interval', 60)),
-                    autoExchangeFixedGB: Math.max(1, num('np-set-fixedgb', 10)),
+                    autoExchangeFixedGB: fixedGB,
                     autoExchangeFixedType: document.getElementById('np-set-fixedtype')?.value === 'download' ? 'download' : 'upload',
                     autoExchangeAmountGB: amountGB,
                     autoExchangeAmountTierKey: amountTierKey,
@@ -3471,13 +4067,12 @@
                         ? (resetAmountTask ? amountGB : priorRemaining)
                         : priorRemaining,
                     autoExchangeAmountCompletedGB: autoExchangeMode === 'amount'
-                        ? (resetAmountTask ? 0 : Math.max(0, Number(settings.autoExchangeAmountCompletedGB) || 0))
-                        : Math.max(0, Number(settings.autoExchangeAmountCompletedGB) || 0),
+                        ? (resetAmountTask ? 0 : Math.max(0, Number(latestSettings.autoExchangeAmountCompletedGB) || 0))
+                        : Math.max(0, Number(latestSettings.autoExchangeAmountCompletedGB) || 0),
                     autoExchangeCooldownMode: cooldownMode?.value === 'manual' ? 'manual' : 'auto',
                     autoExchangeCooldownSeconds: Math.max(1, num('np-set-cooldownsecs', 10)),
-                    autoExchangeMaxGBPerRun: Math.max(1, num('np-set-maxgb', 100)),
+                    autoExchangeMaxGBPerRun: maxGB,
                     autoExchangeMinBonusKeep: Math.max(0, num('np-set-keepbonus', 0)),
-                    strategy: document.getElementById('np-set-strategy').value,
                     demotionWarning: document.getElementById('np-set-demotion').checked,
                     panelPosition: document.getElementById('np-set-position').value,
                 };
@@ -3489,11 +4084,29 @@
                 if (newSettings.panelPosition) {
                     this.setPosition(newSettings.panelPosition);
                 }
-                overlay.remove();
+                close();
+                this.update();
                 showNotification('设置已保存', 'success');
+                };
+                if (globalThis.navigator?.locks?.request) {
+                    try {
+                        await navigator.locks.request(`np-exchange:${window.location.origin}`, { ifAvailable: true }, lock => {
+                            if (lock) save();
+                            else {
+                                const error = dialog.querySelector('#np-settings-error');
+                                error.hidden = false;
+                                error.textContent = '本站有兑换任务正在执行。请先停止并等待核验结束，再保存设置。';
+                            }
+                        });
+                    } catch (error) {
+                        const element = dialog.querySelector('#np-settings-error');
+                        element.hidden = false;
+                        element.textContent = `保存失败：${error.message || error}`;
+                    }
+                } else save();
             });
             document.getElementById('np-btn-reparse')?.addEventListener('click', () => {
-                overlay.remove();
+                close();
                 if (getPath().endsWith('faq.php')) {
                     FAQParser.parse();
                     this.update();
@@ -3503,23 +4116,24 @@
                 }
             });
             document.getElementById('np-btn-reset')?.addEventListener('click', () => {
-                if (confirm('确定要清除所有存储数据吗？')) {
+                if (confirm('清除本站规则和当前账号缓存？自动兑换将停止，设置保留。')) {
+                    BonusExchange.requestStop();
                     Storage.delete('RULES');
                     Storage.delete('USER_STATS');
-                    Storage.delete('LAST_EXCHANGE');
                     Storage.delete('PARSED_FAQ');
                     this.update();
-                    overlay.remove();
+                    close();
                     showNotification('数据已重置', 'info');
                 }
             });
 
             // 点击遮罩关闭
             overlay.addEventListener('click', (e) => {
-                if (e.target === overlay) overlay.remove();
+                if (e.target === overlay) close();
             });
 
-            if (modeSelect?.value === 'amount') ensureAmountTiers();
+            syncModeConfig();
+            dialog.querySelector('#np-set-auto').focus();
         },
 
         /** 读取站点档位仅使用 GET；选项值不由页面 HTML 直接拼接，避免注入。 */
@@ -3530,6 +4144,8 @@
                 const parsed = await BonusExchange._getTiers();
                 const tiers = parsed?.tiers?.filter(t =>
                     (t.type === 'upload' || t.type === 'download')
+                    && (t.type !== 'upload' || t.effect === 'increase')
+                    && t.priceKnown && t.effect !== 'unknown'
                     && Math.abs(t.gb - 100) < 0.001
                 ) || [];
                 select.replaceChildren();
@@ -3539,7 +4155,7 @@
                     option.value = AutoExchange._tierKey(tier);
                     option.dataset.gb = String(tier.gb);
                     option.dataset.cost = String(tier.cost);
-                    option.textContent = `${tier.type === 'download' ? '下载量' : '上传量'} ${tier.gb} GB（${tier.cost} 魔力值）`;
+                    option.textContent = `${tier.type === 'download' ? (tier.effect === 'decrease' ? '减少下载' : '增加下载') : '增加上传'} ${tier.gb} GB（${tier.cost} 魔力值）`;
                     option.selected = option.value === selectedKey;
                     select.appendChild(option);
                 }
@@ -3572,7 +4188,7 @@
                 return;
             }
             const count = Math.ceil(amount / tierGB);
-            preview.textContent = `预计 ${count} 次，实际兑换 ${count * tierGB} GB，约消耗 ${count * cost} 魔力值`;
+            preview.textContent = `指定档位：${count} 次，实际兑换 ${count * tierGB} GB，约消耗 ${count * cost} 魔力值（不进行组合优化）`;
         },
     };
 
@@ -3622,12 +4238,12 @@
         });
         GM_registerMenuCommand('💱 执行晋级兑换', async () => {
             const result = await BonusExchange.executeExchange({
-                confirmTimeUnmet: confirmTimeUnmetExchange,
+                confirmExchange: confirmPromotionExchange,
             });
             if (result.success) {
                 showNotification(`✅ 兑换完成: ${result.message || '成功'}`, 'success', 6000);
             } else if (result.cancelled) {
-                showNotification('已取消提前兑换', 'info', 3000);
+                showNotification('已取消兑换', 'info', 3000);
             } else {
                 showNotification(`兑换未执行: ${result.reason}`, 'warning', 5000);
             }
@@ -3677,17 +4293,17 @@
                 // 将这次真实操作同步到脚本的 10 秒冷却，避免页面刚加载就重复提交。
                 const pageText = document.body?.innerText || document.body?.textContent || '';
                 const nativeExchangeSuccess = /祝贺你[^。！\n]*(?:成功增加|成功兑换)[^。！\n]*(?:上传值|下载值|上传量|下载量)/.test(pageText);
-                if (nativeExchangeSuccess) Storage.setLastExchange(Date.now());
                 await sleep(300);
                 await UserStats.collect();
+                if (nativeExchangeSuccess) Storage.setLastExchange(Date.now());
                 Panel.init();
 
                 const evalResult = RuleEngine.evaluate();
                 if (evalResult.needsExchange && evalResult.exchangePlan) {
                     const p = evalResult.exchangePlan;
                     const parts = [];
-                    if (p.downloadGB > 0) parts.push(`下载量 ${p.downloadGB} GB`);
-                    if (p.uploadGB > 0) parts.push(`上传量 ${p.uploadGB} GB`);
+                    if (p.downloadGB > 0) parts.push(`下载量 ${p.downloadGB.toFixed(2)} GB`);
+                    if (p.uploadGB > 0) parts.push(`上传量 ${p.uploadGB.toFixed(2)} GB`);
                     showNotification(`检测到晋级缺口: ${parts.join(' + ')}，点击面板"🎯 晋级兑换"执行`, 'info', 6000);
                 }
                 break;
